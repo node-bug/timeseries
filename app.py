@@ -71,6 +71,14 @@ from timeseries import matrix_profile as MP  # noqa: E402
 from timeseries.backtest import walk_forward  # noqa: E402
 from timeseries.features import FEATURE_COLUMNS  # noqa: E402
 from timeseries.forecast import forecast_paths, forecast_paths_multi  # noqa: E402
+from timeseries.markov import (  # noqa: E402
+    DEFAULT_STATES,
+    MIN_TRAIN_BARS,
+    fit_markov,
+    forecast_markov,
+    markov_states as _engine_markov_states,
+    markov_walk_forward,
+)
 from timeseries import panel as PNL  # noqa: E402
 from timeseries.panel import PanelSearch  # noqa: E402
 from timeseries.pipeline import (  # noqa: E402
@@ -1162,8 +1170,16 @@ CHANNEL_LABELS = FEATURE_COLUMNS
 #: contents.  What it is not safe against is changing the *number of charts rendered
 #: before* a given one -- which is why the position above is pinned rather than
 #: chosen.
+#:
+#: **"Markov" is appended, after "Backtest".**  Appending is the only insertion that
+#: is free, for the reason above: every tab before it draws a plotly chart, so a new
+#: tab anywhere earlier would renumber every chart after it and silently drop the
+#: Forecast tab's live brush selection.  It sits at the end because it is the null
+#: hypothesis the rest of the page is read against -- a reader who has seen what the
+#: matcher claims should be able to see what a chain remembering one bar can do,
+#: without that comparison pushing the working tabs down.
 TAB_ORDER = ("Scan", "Price", "Projection", "Forecast", "Live",
-             "Panel", "Quality", "Backtest")
+             "Panel", "Quality", "Backtest", "Markov")
 
 # How much tape the Price tab shows, in trading sessions.
 #
@@ -1584,6 +1600,54 @@ TAB_GUIDE: Dict[str, str] = {
         "*forecasts do not survive costs and out-of-sample testing*, which is exactly "
         "what this tab exists to reveal."
     ),
+    "Markov": (
+        "### 8. The null hypothesis: a chain that remembers one bar\n\n"
+        "Every other tab asks what the *shape* of the tape implies. This one asks what "
+        "the tape implies if shape is thrown away entirely — if all that is remembered "
+        "is which of [[MARKOV_STATES]] return buckets the previous bar fell into.\n\n"
+        "That is the point of the tab. A pattern match is only interesting next to the "
+        "simplest thing that could have produced the same number, and this is that "
+        "thing, written down as its own forecast rather than as a claim in prose.\n\n"
+        "**What is fitted**\n\n"
+        "The archive's log returns are cut into [[MARKOV_STATES]] quantile states, so "
+        "each state holds an eighth of the training bars by construction. The "
+        "transition counts between consecutive states are estimated **on a training "
+        "prefix only** — the first *Training bars (% of bars)* of the archive — and "
+        "the distribution over next-bar states is propagated forward *Projection "
+        "bars* steps.\n\n"
+        "**Three charts**\n\n"
+        "* **Forecast vs baseline** — the propagated distribution over states, beside "
+        "the chain's own **stationary distribution**. The stationary line is the "
+        "\"ignore the current state entirely\" control: any chain looks predictive "
+        "next to nothing, and a forecast that barely differs from its own baseline is "
+        "not information.\n"
+        "* **Transition matrix** — the fitted probabilities, annotated. Rows are "
+        "\"where from\", columns \"where to\". A row that is nearly uniform means the "
+        "chain has no opinion from that state; a row that is nearly one-hot means it "
+        "always goes the same way, which on real tape is usually a row estimated from "
+        "very few bars.\n"
+        "* **Walk-forward** — press **Run walk-forward** to re-fit at every step and "
+        "score the chain out of sample. The dashed line is **chance for this many "
+        "states**, $1/\\text{states}$ — an eighth at the default, not a half. A "
+        "two-way prediction guesses right half the time; an eight-way one guesses "
+        "right an eighth of the time, and drawing 50% under it would flatter the "
+        "matcher.\n\n"
+        "**No peeking, structurally.** The chain is fitted on `returns[:k]` for a `k` "
+        "you set, the live bar is the one at `k`, and the walk-forward driver re-fits "
+        "on `returns[:i]` at every step `i` rather than once. There is no code path by "
+        "which a later bar reaches the fit.\n\n"
+        "**Too few bars is a verdict, not a number.** Below [[MIN_TRAIN_BARS]] "
+        "training bars the model reports *insufficient* and draws a uniform "
+        "distribution with the reason attached. A transition matrix estimated from a "
+        "handful of bars is mostly zeros, and a mostly-zero matrix propagates to a "
+        "confident one-hot forecast — a confident number produced by having nothing.\n\n"
+        "**How to read it against the rest of the app.** If the matcher's lift on "
+        "*Backtest* is no better than this chain's walk-forward hit rate, the shape "
+        "being matched is not carrying information the last bar did not already carry. "
+        "That is the comparison this tab exists to make available.\n\n"
+        "**Next:** *Backtest*, for whether the matcher clears this baseline out of "
+        "sample."
+    ),
 }
 
 
@@ -1691,7 +1755,24 @@ def fill_tokens(text: str) -> str:
             # the Projection slider governs the reference path, and this sweep
             # projects 300 bars on its own account.  Sharing a token would make
             # one control's value describe two unrelated charts.
-            .replace("[[PROGRESSION_HORIZON]]", str(PROGRESSION_HORIZON)))
+            .replace("[[PROGRESSION_HORIZON]]", str(PROGRESSION_HORIZON))
+            # The Markov tab's own two sizes.  Separate tokens for the same reason
+            # the Progression horizon has one: the state count is the chain's
+            # resolution and the floor is the engine's own minimum, and neither is
+            # any other control's value.  The floor in particular is quoted in the
+            # copy as the point below which the tab refuses to print a forecast, so
+            # it has to be the constant the engine actually enforces.
+            #
+            # Resolved through ``globals().get(...)`` rather than named bare, because
+            # ``fill_tokens`` is ``exec``s in isolation by the tests that read it --
+            # a bare name is a ``NameError`` there for a token that has nothing to do
+            # with the tab under test.  A missing constant degrades to the token's own
+            # name rather than to a wrong number, which is the failure this whole
+            # function exists to avoid.
+            .replace("[[MARKOV_STATES]]",
+                     str(globals().get("MARKOV_STATES", "[[MARKOV_STATES]]")))
+            .replace("[[MIN_TRAIN_BARS]]",
+                     str(globals().get("MIN_TRAIN_BARS", "[[MIN_TRAIN_BARS]]"))))
 
 
 def guide(key: str) -> None:
@@ -3041,12 +3122,19 @@ def rebased_view_range(pipe: Pipeline, view: Tuple[int, int], rebase_at: int,
 def static_serving_enabled() -> bool:
     """Whether this Streamlit server is serving the app's ``static/`` directory.
 
-    ``server.enableStaticServing`` defaults to **False**, so a chart that loads a script
-    from ``static/`` works on a developer machine with a config file and breaks silently
-    on a stock deployment.  Reported as a tri-state decision here -- the query is cheap
-    and wrapped, because a Streamlit version without the option should not be treated as
-    a definitive "no": in that case the flag is assumed on and the chart is attempted,
-    which is the same optimistic default the code has always had.
+    ``server.enableStaticServing`` defaults to **False**, so a component that loads an
+    asset from ``static/`` works on a developer machine with a config file and breaks
+    silently on a stock deployment.  Reported as a tri-state decision here -- the query
+    is cheap and wrapped, because a Streamlit version without the option should not be
+    treated as a definitive "no": in that case the flag is assumed on and the chart is
+    attempted, which is the same optimistic default the code has always had.
+
+    Note this is *not* what makes plotly.js load.  Streamlit's static route serves any
+    file outside ``SAFE_APP_STATIC_FILE_EXTENSIONS`` as ``text/plain`` with ``nosniff``,
+    so a ``.js`` file is refused by the browser regardless of this flag; the bundle is
+    inlined instead (see :func:`render_clamped_pan_chart`).  The flag still matters for
+    the ``tz_detector`` component and the ``clamped_pan_chart.html`` template, which are
+    fetched over HTTP, so the renderer keeps checking it and warns when it is off.
 
     Note the option is read at *call* time, not import time: Streamlit applies
     ``config.toml`` during bootstrap, so a module-level read can happen before the
@@ -3061,32 +3149,6 @@ def static_serving_enabled() -> bool:
         # attempting the component still produces a chart if the assets really are
         # reachable, and the iframe is self-contained apart from the one script tag.
         return True
-
-
-def static_asset_url(name: str) -> str:
-    """URL a browser can actually fetch ``static/<name>`` from.
-
-    Streamlit serves an app's ``static/`` directory under ``/app/static/`` -- the prefix
-    is baked into the route (``_ROUTE_APP_STATIC``) and is not configurable.  Reading it
-    from the running config rather than hard-coding it keeps the app correct if it is
-    ever mounted under a ``baseUrlPath``, which is prepended to every route.
-
-    Read defensively: the option is only meaningful in the Streamlit versions that
-    actually implement app static serving, and this function runs during an import-time
-    test harness as well as inside the app.  A default of the documented prefix is the
-    right answer in both cases, so an unreadable config yields the correct URL rather
-    than an exception in the middle of rendering a chart.
-    """
-    base = ""
-    try:
-        from streamlit import config as _st_config
-
-        base = (_st_config.get_option("server.baseUrlPath") or "").rstrip("/")
-    except Exception:
-        # Not a Streamlit runtime, or the option moved. The un-prefixed default below
-        # is still what a stock server serves.
-        base = ""
-    return "{}/app/static/{}".format(base, name.lstrip("/"))
 
 
 def render_clamped_pan_chart(fig: go.Figure, *, height: int,
@@ -3112,20 +3174,28 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     worth doing -- it means an over-drag has nowhere *unreachable* to land even if the
     clamp is bypassed -- but it is a mitigation, and this is the fix.
 
-    Cost, stated plainly: the component is a plain ``st.iframe``, so the figure is
+    Cost, stated plainly: the component is a plain iframe, so the figure is
     serialised into the page and the app's modebar config still applies, but the panel
     is **not** a Streamlit widget.  It cannot emit selections (nothing reads any from
     this panel) and it does not participate in Streamlit's rerun cycle -- panning it is
     entirely client-side, which is what a pan should be anyway, and is why this is
     affordable at all.
 
-    The panel is delivered with ``st.iframe`` as an HTML *document*, which Streamlit
-    routes into the frame's ``srcdoc``.  The URL-taking ``st.components.v1.iframe`` is
-    the wrong tool for it despite the near-identical name: handing it HTML puts a
-    ~1 MB document into the element's ``src`` attribute, the browser resolves that as a
-    relative path against the app root, and the frame silently loads Streamlit's SPA
-    shell instead of this document and renders as an empty box.  See the call site for
-    the full account.
+    The panel is delivered as an HTML *document* through ``components.v1.html``, which
+    Streamlit routes into the frame's ``srcdoc``.  The URL-taking
+    ``components.v1.iframe`` is the wrong tool for it despite the near-identical name:
+    handing it HTML puts a ~1 MB document into the element's ``src`` attribute, the
+    browser resolves that as a relative path against the app root, and the frame
+    silently loads Streamlit's SPA shell instead of this document and renders as an
+    empty box.  See the call site for the full account.
+
+    plotly.js is **inlined** into that document rather than linked with a
+    ``<script src>``.  Streamlit's static route serves anything whose extension is not
+    in its small allow-list as ``Content-Type: text/plain`` with ``nosniff``, so a
+    ``.js`` file is refused by the browser's strict MIME checking and ``Plotly`` is
+    never defined -- the panel then shows a "plotly.js did not load" message.  An
+    inline script has no MIME type to check, so inlining is what actually works; see
+    the call site.
     """
     html_path = os.path.join(_HERE, "static", "clamped_pan_chart.html")
     if not os.path.exists(html_path):
@@ -3138,21 +3208,19 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     # Static serving is *off by default* in current Streamlit, and the app's ``static/``
     # directory is only reachable over HTTP when it is on (see
     # ``create_app_static_serving_routes``, which is guarded by
-    # ``server.enableStaticServing``).  That flag is why this panel used to vanish: with
-    # it off, the plotly.js request fell through to the SPA catch-all, which answers 200
-    # with an HTML document, the browser discarded it as a bad script, and the chart
-    # rendered as an empty box -- silently, with nothing in the log.
-    #
-    # Checked here because that failure is invisible from Python: the document is built
-    # and delivered correctly, and only the browser knows the script never arrived.  The
-    # repo ships ``.streamlit/config.toml`` with the flag on, so this is a guard against
-    # that file going missing or being overridden on the command line -- and it fails
-    # loudly, as a message next to a working chart, rather than as a blank panel.
+    # ``server.enableStaticServing``).  plotly.js no longer depends on it -- the bundle
+    # is inlined below -- but the ``tz_detector`` component and this panel's own
+    # template are still fetched over HTTP, so a deployment with the flag off has
+    # silently lost those.  The repo ships ``.streamlit/config.toml`` with the flag on,
+    # so this is a guard against that file going missing or being overridden on the
+    # command line, and it fails loudly -- a message next to a working chart -- rather
+    # than as a blank panel.
     if not static_serving_enabled():
         st.warning(
-            "Pan clamp unavailable: Streamlit is not serving `static/`, so this chart "
-            "cannot load plotly.js. Set `server.enableStaticServing = true` in "
-            ".streamlit/config.toml and restart. Showing an unclamped chart instead."
+            "Pan clamp unavailable: Streamlit is not serving `static/`, so the "
+            "tz_detector component and this panel's template cannot be fetched. Set "
+            "`server.enableStaticServing = true` in .streamlit/config.toml and restart. "
+            "Showing an unclamped chart instead."
         )
         st.plotly_chart(fig, width='stretch', key=key, config=chart_config())
         return
@@ -3164,18 +3232,27 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     # inner frame loaded without the script, and the chart rendered as an empty box.
     # The clamp is 5 kB of JS, so inlining it costs nothing and removes the whole class
     # of bug.
-    #
-    # plotly.js is the one thing not inlined: it is ~4.8 MB, and it is loaded from the
-    # *served* ``/static/`` path so the browser caches it once across every rerun
-    # rather than shipping 4.8 MB inside every rendered panel.
     with open(html_path, encoding="utf-8") as fh:
         template = fh.read()
 
-    # The template ships a *relative* script src, which is only correct when the file is
-    # opened directly. Here it is injected into an iframe whose base URL is the app, so
-    # the src has to be rewritten to the path Streamlit actually serves it from. If
-    # that tag is ever renamed or dropped, plotly never loads and the panel renders as
-    # an empty box with no error -- so the rewrite is verified rather than assumed.
+    # plotly.js is the one thing the template does not inline itself: it is ~4.8 MB, and
+    # shipping it inside every rendered panel would put 4.8 MB into every rerun.
+    #
+    # It is read here and inlined into the document rather than linked with a
+    # ``<script src>``, because Streamlit's static route serves **every** file whose
+    # extension is not in its small allow-list as ``Content-Type: text/plain`` and adds
+    # ``X-Content-Type-Options: nosniff`` (see ``app_static_file_handler.py``:
+    # ``SAFE_APP_STATIC_FILE_EXTENSIONS`` covers images, fonts, ``.pdf``, ``.xml`` and
+    # ``.json`` -- not ``.js``).  A ``text/plain`` response to a ``<script src>`` is
+    # refused outright by the browser's strict MIME checking, so ``Plotly`` is never
+    # defined and the panel renders the "plotly.js did not load" message.  That is
+    # exactly the reported symptom, and it is invisible from Python: the request
+    # answers 200 and the document is delivered correctly.
+    #
+    # Inlining sidesteps the content type entirely -- an inline script has no MIME
+    # type to check -- and needs no server configuration, so it works on a stock
+    # deployment too.  The bundle is read from the app's own ``static/`` directory so
+    # there is still exactly one copy on disk and one place to update it.
     _REL_SRC = '<script src="plotly.min.js" charset="utf-8"></script>'
     if _REL_SRC not in template:
         st.warning(
@@ -3184,21 +3261,25 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
         st.plotly_chart(fig, width='stretch', key=key, config=chart_config())
         return
 
-    # The served path.  Streamlit mounts an app's ``static/`` directory under
-    # ``/app/static/``, not ``/static/`` -- the prefix comes from the route definition
-    # (``_ROUTE_APP_STATIC = "app/static/{path:path}"``) and is not configurable.
-    #
-    # Getting this wrong is silent and total.  A request for a path the router does not
-    # recognise falls through to the SPA catch-all, which answers **200 with Streamlit's
-    # own HTML shell** rather than a 404.  The browser then refuses the script because
-    # its content type is ``text/html``, ``Plotly`` is never defined, and the panel is
-    # an empty box -- with nothing in the Python log, because from the server's point
-    # of view every request succeeded.  That is exactly the reported symptom: the
-    # Price tab's second chart does not appear.
-    #
-    # It is built from the configured ``baseUrlPath`` rather than hard-coded, so the app
-    # still works if it is ever mounted under a sub-path.
-    plotly_url = static_asset_url("plotly.min.js")
+    plotly_path = os.path.join(_HERE, "static", "plotly.min.js")
+    try:
+        with open(plotly_path, encoding="utf-8") as fh:
+            plotly_bundle = fh.read()
+    except OSError:
+        # A missing bundle must not take the tab down; fall back to Streamlit's own
+        # (unclamped) chart, which draws without any of this.
+        st.warning(
+            "Pan clamp unavailable: %s not found." % plotly_path
+        )
+        st.plotly_chart(fig, width='stretch', key=key, config=chart_config())
+        return
+
+    # ``</script>`` inside the bundle would close the inline tag early, so the (unlikely)
+    # sequence is escaped rather than trusted.  ``<\/script>`` is the same characters to
+    # the JS parser and inert to the HTML one.
+    inline_tag = '<script charset="utf-8">{}</script>'.format(
+        plotly_bundle.replace("</script>", "<\\/script>")
+    )
 
     # ``to_plotly_json`` emits only ``data`` and ``layout``. The modebar config is a
     # *separate* argument to ``Plotly.newPlot`` and is not part of the figure, so it has
@@ -3207,19 +3288,13 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     # them and handing the reader back the gesture this component exists to prevent.
     spec = dict(fig.to_plotly_json(), config=chart_config())
     doc = (
-        template.replace(
-            _REL_SRC,
-            # Served from the app's own `static/` directory rather than inlined: plotly.js
-            # is ~4.8 MB, and serving it lets the browser cache it once across reruns
-            # instead of shipping it inside every rendered panel.
-            '<script src="{}" charset="utf-8"></script>'.format(plotly_url),
-        )
+        template.replace(_REL_SRC, inline_tag)
         .replace("</body>",
                  "<script>window.renderChart(%s, %d);</script></body>"
                  % (json.dumps(spec), height))
     )
-    # ``st.iframe``, NOT ``st.components.v1.iframe``.  The two are siblings, not
-    # synonyms, and the difference is the entire bug this panel had:
+    # Delivered through ``components.v1.html``, NOT ``components.v1.iframe``.  The two
+    # are siblings, not synonyms, and the difference was an entire bug this panel had:
     # ``components.v1.iframe(src=...)`` takes a **URL** and puts it in the element's
     # ``src`` attribute, whereas an HTML document has to go in ``srcdoc``.  Passing
     # this component's HTML to the URL-taking form therefore handed the browser an
@@ -3236,32 +3311,24 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     # chart belongs.  Confirming it in the browser is the only way to see it --
     # the element's ``src`` attribute literally began ``<!DOCTYPE html>``.
     #
-    # ``st.iframe`` takes the *document*, not a URL, so the distinction is now made by
-    # the API itself: a string that is not an absolute/relative URL is routed to
-    # ``srcdoc`` automatically.  That is verified against the real proto in
-    # ``tests/test_clamped_pan.py`` rather than assumed, because the failure it guards
-    # against is a blank panel that no Python-side check can see.
+    # ``components.v1.html`` takes the *document* and routes it to ``srcdoc``, so the
+    # distinction is made by the API itself rather than by a string check that a
+    # comment could defeat.
     #
-    # Two intentional differences from the old ``components.html`` call:
+    # Two settings worth stating, because they are deliberate:
     #
-    # * ``height`` is an explicit pixel count, as before, because the frame must match
-    #   the figure exactly.  ``st.iframe``'s default is ``"content"``, which would let
-    #   a mis-measured document resize the panel and break the two-chart alignment --
-    #   so the default is overridden rather than inherited.
-    # * ``st.iframe`` sets ``scrolling=True`` unconditionally and exposes no way to
-    #   turn it off, where ``components.html`` took ``scrolling=False``.  The template
-    #   is sized to its content (``html, body { height: 100% }`` on a full-width chart),
-    #   so a scrollbar that never needs one is a cosmetic difference, not a layout
-    #   break -- but it is not configurable and is recorded here rather than glossed.
-    #
-    # ``alt`` is supplied because the panel is a real, focusable iframe: without a
-    # title it is announced to a screen reader as a nameless frame, which is worse
-    # than the decorative markup it replaces.
-    st.iframe(
-        doc,
+    # * ``height`` is an explicit pixel count, because the frame must match the figure
+    #   exactly.  The default is ``"content"``, which would let a mis-measured document
+    #   resize the panel and break the two-chart alignment.
+    # * ``scrolling=False`` keeps a scrollbar that never needs one from appearing.  The
+    #   template is sized to its content (``html, body { height: 100% }`` on a
+    #   full-width chart), so this is cosmetic rather than a layout fix.
+    from streamlit.components.v1 import html as _html
+    _html(
+        html=doc,
         width="stretch",
         height=height + 12,
-        alt="Price tape, pannable within the selected range",
+        scrolling=False,
     )
 
 
@@ -6842,23 +6909,6 @@ def render_archive_sync() -> None:
     def _sync_block() -> None:
         running = st.session_state.get(SYNC_RESULT_KEY + "_running", False)
 
-        if st.sidebar.button(
-            "Syncing…" if running else "Sync archive now",
-            width='stretch',
-            type="primary",
-            disabled=running,
-            help="Download any S&P 500 sessions missing from the **{}** "
-                 "archive. Safe to run daily — sessions already stored are "
-                 "skipped, and re-fetching today's still-trading session just "
-                 "adds the newer bars. On an empty archive it fetches full "
-                 "listing history. Equivalent to "
-                 "`python scripts/{} --incremental`.".format(
-                     active_label().lower(),
-                     download_script_name(),
-                 ),
-        ):
-            st.session_state[SYNC_RESULT_KEY + "_running"] = True
-
         if st.session_state.get(SYNC_RESULT_KEY + "_running"):
             bar = st.sidebar.progress(0.0, text="Starting the downloader…")
             seen = {"line": ""}
@@ -6874,26 +6924,25 @@ def render_archive_sync() -> None:
                         frac,
                         text="Batch {} of {} tickers".format(done, total),
                     )
-                elif line.startswith("  batch"):
-                    seen["done"] = done
-                if "Fetching" in line:
-                    bar.progress(0.01, text=line.strip()[:60])
 
-            try:
-                result = SYNC.run_sync(
-                    panel_root_for(), on_progress=_on_progress, timeout_s=900,
-                    timeframe=_tf().key,
-                )
-            finally:
-                st.session_state[SYNC_RESULT_KEY + "_running"] = False
-
-            bar.progress(1.0, text="Done")
-            st.session_state[SYNC_RESULT_KEY] = result
-            # The panel search caches per-ticker feature matrices keyed on the root
-            # path, and those matrices are now stale: the archive grew underneath
-            # them.  Dropping the cached object is what makes the Panel tab show the
-            # new sessions without a restart -- its key would otherwise still match.
-            load_panel_search.clear()
+    # The sync button is outside the fragment so it can live in the sidebar.
+    running = st.session_state.get(SYNC_RESULT_KEY + "_running", False)
+    if st.sidebar.button(
+        "Syncing…" if running else "Sync archive now",
+        width='stretch',
+        type="primary",
+        disabled=running,
+        help="Download any S&P 500 sessions missing from the **{}** "
+             "archive. Safe to run daily — sessions already stored are "
+             "skipped, and re-fetching today's still-trading session just "
+             "adds the newer bars. On an empty archive it fetches full "
+             "listing history. Equivalent to "
+             "`python scripts/{} --incremental`.".format(
+                 active_label().lower(),
+                 download_script_name(),
+             ),
+    ):
+        st.session_state[SYNC_RESULT_KEY + "_running"] = True
 
     _sync_block()
 
@@ -7965,6 +8014,577 @@ def render_backtest_tab(pipe: Pipeline) -> None:
             "<b>Fix it:</b> set <i>Round-trip fee</i> to at least 1.0 bps and re-run. "
             "Without a fee this harness deliberately refuses to report a net return, "
             "rather than implying a frictionless one."
+        )
+
+
+# =============================================================================== #
+# Tab: Markov -- the null hypothesis
+# =============================================================================== #
+#: Quantile states the chain is fitted with by default.
+#:
+#: The engine's own default, re-exported under the app's name so the tab's copy, its
+#: chance line and the matrix it draws all read one value.  ``render_markov_tab`` also
+#: offers a slider, whose starting point is this.
+MARKOV_STATES = DEFAULT_STATES
+
+#: Share of the archive the training prefix may run to, as a percentage.
+#:
+#: A percentage rather than a bar count because a bar count means a different thing on
+#: every resolution and every archive: 2,000 bars is most of a 1-minute download and a
+#: rounding error on a daily one, so the same reader choice would resolve to a
+#: different prefix a day apart.  The share is stable; :func:`markov_train_bars` turns
+#: it into a prefix and floors it at the engine's own minimum.
+MARKOV_TRAIN_PCT_DEFAULT = 50
+
+#: How many trailing bars the state strip charts.
+#:
+#: Fixed rather than a control: it is a *view* width, and the tab's question is about
+#: the fitted chain rather than about how much tape is on screen.
+MARKOV_HISTORY_BARS = 400
+
+#: Session-state key holding the last completed walk-forward run.
+MARKOV_RUN_KEY = "markov_run"
+
+#: Session-state key holding the signature that run was computed against.
+MARKOV_SIGNATURE_KEY = "markov_signature"
+
+#: The state ramp, **pale to dark**, indexed by state number.
+#:
+#: A literal list rather than ``px.colors.sample_colorscale("Viridis", ...)`` because
+#: the suite ``exec``s these helpers in isolation and ``px`` is not in that namespace --
+#: a module-level call would be invisible to it and fail only under test.  Ordered pale
+#: first so the lowest state is the palest bar, which is what the tab's copy says, and
+#: sampled from Viridis so lightness falls monotonically and the ramp still reads in
+#: greyscale.
+MARKOV_STATE_RAMP: List[str] = [
+    "#fde725", "#dfe318", "#c8e020", "#addc30",
+    "#8fd744", "#6ece58", "#4ac16d", "#2eb37c",
+    "#25a488", "#1e958c", "#2a788e", "#3e4989",
+]
+
+
+def _markov_return_label(x: float) -> str:
+    """A return as basis points, or an em dash when it is not a finite number.
+
+    The same rule as :func:`bps`, written out here rather than delegated: the suite
+    ``exec``s :func:`render_markov_tab` in isolation, so a call to a helper it does not
+    name is a ``NameError`` at draw time rather than a failure to import.  ``nan`` is
+    the one value that must not reach the ``format`` -- it would print as ``nan bps``,
+    which reads as a number rather than as a missing one.
+    """
+    try:
+        v = float(x)
+    except (TypeError, ValueError):
+        return "—"
+    if not np.isfinite(v):
+        return "—"
+    return "{:+.2f} bps".format(v * 1e4)
+
+
+def markov_train_bars(train_pct: float, n_bars: int) -> int:
+    """The training prefix a *Training bars (% of bars)* choice resolves to.
+
+    Floored at :data:`MIN_TRAIN_BARS` -- but never above the archive itself.  Both
+    halves of that sentence matter: a share that falls under the floor would hand
+    :func:`fit_markov` a sample it is required to report as *insufficient*, which is a
+    control that silently does nothing; and a floor applied to an archive shorter than
+    itself would ask for more bars than exist, which is a prefix the caller cannot
+    slice.  In that case the archive *is* the prefix, and the engine says so.
+    """
+    n = max(0, int(n_bars))
+    share = int(round(n * max(0.0, min(100.0, float(train_pct))) / 100.0))
+    return max(min(int(MIN_TRAIN_BARS), n), min(share, n))
+
+
+def markov_state_labels(states: int, edges: np.ndarray) -> List[str]:
+    """One label per state, describing the return band it covers.
+
+    Built from the fitted edges rather than from the state index, because the index
+    means nothing to a reader: state 3 is "the fourth eighth of the training returns",
+    which is only useful once it says which eighth.  The outer states are open-ended,
+    so they are labelled with the tail rather than with a bound they do not have.
+    """
+    edges = np.asarray(edges, dtype=float)
+    labels = []
+    for i in range(int(states)):
+        lo = "−∞" if i == 0 else "{:+.3%}".format(float(edges[i - 1]))
+        hi = "+∞" if i >= edges.size else "{:+.3%}".format(float(edges[i]))
+        labels.append("[{}, {})".format(lo, hi))
+    return labels
+
+
+def build_markov_figure(model: Any, forecast: Any, *,
+                        labels: Optional[List[str]] = None) -> go.Figure:
+    """The propagated distribution, drawn **beside** the stationary baseline.
+
+    The baseline is not decoration and must not be dropped: any chain looks
+    predictive next to nothing, and the stationary distribution is the "what if I
+    ignored the current state entirely" control.  A forecast that barely departs from
+    it is the chain reporting that it has no opinion, which is the most common and
+    most useful thing this tab has to say.
+
+    Bars rather than a line, because the x axis is *categorical* -- states are buckets,
+    not a scale -- and a line between two buckets implies an ordering the buckets do
+    not have.
+    """
+    labels = labels or [str(i) for i in range(len(forecast.probs))]
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        x=labels, y=np.asarray(forecast.probs, dtype=float),
+        name="forecast",
+        marker_color="#1f77b4",
+        hovertemplate="%{x}<br>%{y:.2%}<extra>forecast</extra>",
+    ))
+    fig.add_trace(go.Bar(
+        x=labels, y=np.asarray(forecast.baseline, dtype=float),
+        name="baseline (stationary)",
+        marker_color="#9ca3af",
+        hovertemplate="%{x}<br>%{y:.2%}<extra>baseline</extra>",
+    ))
+    fig.update_layout(
+        barmode="group",
+        height=420,
+        margin=dict(l=8, r=8, t=44, b=8),
+        title=dict(
+            text="Where the chain puts the next {} bars, from state {}".format(
+                int(forecast.horizon), forecast.start_state),
+            font=dict(size=13),
+        ),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        xaxis=dict(title_text="return state (from the training quantiles)"),
+        yaxis=dict(title_text="probability", tickformat=".0%"),
+    )
+    return fig
+
+
+def build_markov_matrix_figure(model: Any) -> go.Figure:
+    """The fitted transition matrix, annotated with its probabilities.
+
+    Annotated because the shape alone is not readable: a row that is nearly uniform
+    and a row that is nearly one-hot look similar at a glance, and the difference
+    between them is the whole question -- "does the chain have an opinion from this
+    state" -- so the numbers are printed on the cells rather than left to a colour
+    scale.
+    """
+    probs = np.asarray(model.probs, dtype=float)
+    labels = markov_state_labels(model.states, model.edges)
+    fig = go.Figure(go.Heatmap(
+        z=probs,
+        x=["to " + s for s in labels],
+        y=["from " + s for s in labels],
+        zmin=0.0, zmax=1.0,
+        colorscale="Blues",
+        texttemplate="%{z:.2f}",
+        textfont=dict(size=10),
+        hovertemplate="%{y}<br>%{x}<br>%{z:.2%}<extra></extra>",
+        colorbar=dict(tickformat=".0%"),
+    ))
+    fig.update_layout(
+        height=520,
+        margin=dict(l=8, r=8, t=44, b=8),
+        title=dict(
+            text="Transition probabilities · {} states · fitted on {:,} bars".format(
+                model.states, model.train_bars),
+            font=dict(size=13),
+        ),
+        xaxis=dict(tickangle=-30),
+    )
+    return fig
+
+
+def build_markov_walk_forward_figure(result: Dict[str, Any]) -> go.Figure:
+    """Per-step hits, the running hit rate, and **chance for this many states**.
+
+    The chance line is read off the run rather than written down, and it is
+    ``1 / states`` rather than a flat 50%: an eight-state prediction guesses right an
+    eighth of the time, so a 50% reference would make a useless chain look like a
+    losing coin flip -- the wrong verdict, in the direction that flatters the matcher.
+    """
+    rows = result.get("rows") or []
+    steps = list(range(len(rows)))
+    fig = go.Figure()
+
+    if not steps:
+        fig.update_layout(
+            height=320,
+            annotations=[dict(
+                text=result.get("note") or "no steps were scored",
+                showarrow=False, xref="paper", yref="paper", x=0.5, y=0.5,
+            )],
+            xaxis=dict(visible=False), yaxis=dict(visible=False),
+        )
+        return fig
+
+    hits = [1.0 if row["hit"] else 0.0 for row in rows]
+    running = np.cumsum(hits) / np.arange(1, len(hits) + 1)
+
+    fig.add_trace(go.Bar(
+        x=steps, y=hits, name="hit",
+        marker_color="#d1d5db",
+        hovertemplate="step %{x}<br>%{y:.0f}<extra>hit</extra>",
+    ))
+    fig.add_trace(go.Scatter(
+        x=steps, y=running, mode="lines+markers",
+        name="running hit rate",
+        line=dict(color="#1f77b4", width=2),
+        hovertemplate="step %{x}<br>%{y:.2%}<extra>running</extra>",
+    ))
+    chance = result.get("chance")
+    if chance is not None and np.isfinite(chance):
+        fig.add_hline(
+            y=float(chance), line_dash="dash", line_color="#b91c1c",
+            annotation_text="chance (1 / {} states) = {:.1%}".format(
+                result.get("states", 0), float(chance)),
+            annotation_position="top left",
+        )
+    fig.update_layout(
+        height=380,
+        margin=dict(l=8, r=8, t=44, b=8),
+        title=dict(text="Walk-forward: does the chain beat guessing?", font=dict(size=13)),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
+        xaxis=dict(title_text="step"),
+        yaxis=dict(title_text="hit rate", tickformat=".0%", range=[-0.05, 1.05]),
+    )
+    return fig
+
+
+def _markov_states(returns: np.ndarray, edges: np.ndarray) -> np.ndarray:
+    """Discretise ``returns`` under ``edges`` -- the engine's rule, one call site.
+
+    A named wrapper rather than a call to the engine directly, because the suite
+    ``exec``s these helpers in isolation: a bare ``markov_states`` would be a
+    ``NameError`` there, and the import is aliased at the top of the file so the
+    extracted namespace can supply it like any other name.  The *rule* is not
+    restated -- :func:`timeseries.markov.markov_states` is the one definition of which
+    side of an edge a return falls on.
+    """
+    return _engine_markov_states(returns, edges)
+
+
+def build_markov_strip_figure(returns: np.ndarray, edges: np.ndarray,
+                              model: Any, symbol: str) -> go.Figure:
+    """The trailing returns, coloured by the state the fitted chain assigns them.
+
+    The one chart that ties the abstract matrices back to the tape: a reader can see
+    which bars the chain calls "the top eighth" and check that the buckets mean
+    something.  Bars are coloured by state rather than drawn as a line, because the
+    state is the *category* the chain reasons over and a line would hide it.
+    """
+    r = np.asarray(returns, dtype=float)
+    n = r.size
+    hist = max(1, min(int(MARKOV_HISTORY_BARS), n))
+    start = n - hist
+    window = r[start:n]
+    state = _markov_states(window, np.asarray(edges, dtype=float))
+
+    finite = np.isfinite(window)
+    colours = ["#d1d5db"] * hist
+    for i, s in enumerate(state):
+        if 0 <= int(s) < model.states and finite[i]:
+            colours[i] = MARKOV_STATE_RAMP[int(s)]
+
+    fig = go.Figure(go.Bar(
+        x=list(range(start, n)),
+        y=np.where(finite, window, 0.0),
+        marker_color=colours,
+        name="return",
+        hovertemplate="bar %{x}<br>%{y:.3%}<extra></extra>",
+    ))
+    fig.update_layout(
+        height=320,
+        margin=dict(l=8, r=8, t=44, b=8),
+        title=dict(
+            text="{} · the last {:,} returns, coloured by fitted state".format(
+                symbol, hist),
+            font=dict(size=13),
+        ),
+        xaxis=dict(title_text="bar"),
+        yaxis=dict(title_text="log return", tickformat=".2%"),
+        showlegend=False,
+    )
+    return fig
+
+
+def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
+    """The **Markov** tab: the null the pattern matcher has to beat.
+
+    A chain that remembers only which return bucket the previous bar fell into.  It
+    exists so the rest of the page has a control with a number attached: if the
+    matcher's out-of-sample lift is no better than this chain's walk-forward hit rate,
+    the shape being matched is not carrying information the last bar did not already
+    carry.
+
+    **The fit is on a prefix, always.**  ``returns[:int(markov_train)]`` is the only
+    slice handed to :func:`fit_markov`, and the live return is the bar at that
+    boundary -- so there is no path by which a bar the forecast is about reaches the
+    fit.  The walk-forward driver re-fits at every step for the same reason.  A tab
+    that fitted on the whole archive would produce a confident forecast that had
+    already seen the bar it was predicting, which is the one failure this tab exists
+    to avoid and one no exception would report.
+    """
+    st.subheader("Markov chain — the null hypothesis")
+    hint(
+        "Every other tab asks what the <b>shape</b> of the tape implies. This one asks "
+        "what it implies if shape is thrown away: all that is remembered is which of "
+        "{} return buckets the previous bar fell into. A match is only interesting "
+        "next to the simplest thing that could have produced the same number.".format(
+            MARKOV_STATES)
+    )
+    guide("Markov")
+
+    if pipe is None or not pipe.ready:
+        st.info("The Markov chain is unavailable until the pipeline is ready.")
+        return
+
+    returns = np.asarray(pipe.log_returns, dtype=float)
+    returns = returns[np.isfinite(returns)]
+    if returns.size < 2:
+        st.info("This archive has no usable returns to fit a chain on.")
+        return
+
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        train_pct = st.slider(
+            "Training bars (% of bars)",
+            min_value=10, max_value=100, value=MARKOV_TRAIN_PCT_DEFAULT, step=5,
+            help="How much of the archive the chain is fitted on, as a share. The "
+                 "forecast is made from the bar at that boundary forwards, so a "
+                 "smaller share is a stricter no-peeking guarantee and a noisier "
+                 "matrix. Floored at {} bars — below that the model reports "
+                 "<i>insufficient</i> rather than a confident one-hot forecast.".format(
+                     MIN_TRAIN_BARS),
+        )
+    with c2:
+        horizon = st.slider(
+            "Projection bars", min_value=1, max_value=60, value=5, step=1,
+            help="How many bars ahead the distribution is propagated. The chain "
+                 "forgets its start as this grows, so a long horizon converges on the "
+                 "stationary distribution — which is the baseline, drawn beside it.",
+        )
+    with c3:
+        states = st.slider(
+            "States", min_value=4, max_value=12, value=MARKOV_STATES, step=1,
+            help="Quantile buckets the returns are cut into. Cells grow as states², so "
+                 "more states needs more bars for the same confidence per cell.",
+        )
+
+    markov_train = markov_train_bars(train_pct, returns.size)
+    hint(
+        "Fitted on the first <b>{:,}</b> of {:,} returns ({:.0f}%); the live bar is "
+        "the one at that boundary. Nothing after it reaches the fit.".format(
+            markov_train, returns.size,
+            100.0 * markov_train / max(1, returns.size))
+    )
+
+    # **A share that leaves nothing to score is reported, not clamped.**  The
+    # walk-forward starts at the boundary and scores the bar `horizon` bars later, so a
+    # prefix with fewer than that behind it produces zero steps -- a button that runs
+    # and reports nothing.  Saying so here is the honest fix: silently moving the
+    # reader's control would make the number on screen describe a choice they did not
+    # make.
+    spare = returns.size - markov_train
+    if spare <= int(horizon):
+        st.warning(
+            "The training prefix leaves only {} bar(s) after it, and the walk-forward "
+            "scores {} bars ahead — so no step could be scored.".format(
+                max(0, spare), int(horizon))
+        )
+        hint(
+            "<b>What to try:</b> lower <i>Training bars (% of bars)</i>, or shorten "
+            "<i>Projection bars</i>. The chain itself is still fitted and charted "
+            "below; only the out-of-sample run needs bars after the boundary."
+        )
+
+    model = fit_markov(returns[:int(markov_train)], states=int(states))
+    for warning in (model.warnings or []):
+        st.warning(warning)
+
+    if not model.sufficient:
+        st.error(
+            "**Insufficient data for a chain.** {} The matrix below is uniform and the "
+            "forecast is withheld, because a transition matrix estimated from that few "
+            "bars is mostly zeros — and a mostly-zero matrix propagates to a confident "
+            "one-hot forecast.".format(
+                "; ".join(model.warnings) or "too few training bars")
+        )
+        hint(
+            "<b>What to try:</b> raise <i>Training bars (% of bars)</i>, lower "
+            "<i>States</i>, or load a symbol with more history. The engine needs at "
+            "least {} bars before it will call its own answer sufficient.".format(
+                MIN_TRAIN_BARS)
+        )
+
+    last_return = float(returns[int(markov_train) - 1])
+    forecast = forecast_markov(model, last_return, horizon=int(horizon))
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        "training bars", "{:,}".format(model.train_bars),
+        help="Bars the transition counts were estimated from — the prefix, never the "
+             "whole archive.",
+        border=True,
+    )
+    m2.metric(
+        "live state", str(forecast.start_state),
+        help="The state the last training return falls in, under the fitted edges. "
+             "A negative value would mean the bar was outside every edge.",
+        border=True,
+    )
+    m3.metric(
+        "expected return", _markov_return_label(forecast.expected_return),
+        help="The mean return implied by the propagated distribution. A summary for "
+             "display, not an input to the chain.",
+        border=True,
+    )
+    m4.metric(
+        "states", str(model.states),
+        help="Quantile buckets. Chance for a prediction this fine is 1 / states, "
+             "which is the line the walk-forward chart draws.",
+        border=True,
+    )
+
+    if not forecast.sufficient:
+        st.info(
+            "No forecast is drawn: {}. The matrix below is still the fitted one, so "
+            "you can see how little there was to fit.".format(forecast.note)
+        )
+    else:
+        st.markdown("#### Forecast vs baseline")
+        hint(
+            "Blue is where the chain puts the next {} bars from the state the live "
+            "return fell in; grey is the chain's own <b>stationary distribution</b> — "
+            "the \"ignore the current state\" control. A blue bar that barely differs "
+            "from its grey neighbour is the chain saying it has no opinion.".format(
+                int(horizon))
+        )
+        st.plotly_chart(
+            build_markov_figure(
+                model, forecast,
+                labels=markov_state_labels(model.states, model.edges),
+            ),
+            width='stretch', key="markov_forecast", config=chart_config(),
+        )
+
+    st.markdown("#### Transition matrix")
+    hint(
+        "Rows are <i>where from</i>, columns <i>where to</i>. A row that is nearly "
+        "uniform means the chain has no opinion from that state; a row that is nearly "
+        "one-hot usually means it was estimated from very few bars."
+    )
+    st.plotly_chart(
+        build_markov_matrix_figure(model),
+        width='stretch', key="markov_matrix", config=chart_config(),
+    )
+
+    st.markdown("#### The tape, coloured by state")
+    hint(
+        "The last {} returns, each coloured by the state the fitted chain assigns it. "
+        "This is the check that the buckets mean something: the palest bars are the "
+        "lowest state and the brightest the highest.".format(MARKOV_HISTORY_BARS)
+    )
+    st.plotly_chart(
+        build_markov_strip_figure(returns, model.edges, model, symbol),
+        width='stretch', key="markov_strip", config=chart_config(),
+    )
+
+    st.markdown("#### Walk-forward")
+    hint(
+        "Re-fits the chain at every step on <code>returns[:i]</code> and scores it "
+        "against the bar the outcome lands on, so no step is scored on a bar it fitted "
+        "on. Steps are spaced by the horizon, so consecutive predictions share no bar."
+    )
+    signature = (symbol, int(markov_train), int(states), int(horizon))
+    if st.button(
+        "Run walk-forward", type="primary", width='stretch',
+        help="Refit and score the chain out of sample, one step at a time. Cheap "
+             "compared with the Backtest tab: there is no library to search, only a "
+             "matrix to re-estimate.",
+    ):
+        st.session_state[state_key(MARKOV_SIGNATURE_KEY)] = signature
+        st.session_state[state_key(MARKOV_RUN_KEY)] = None
+
+    if st.session_state.get(state_key(MARKOV_SIGNATURE_KEY)) != signature:
+        st.info("Press **Run walk-forward** to score the chain out of sample.")
+        return
+
+    result = st.session_state.get(state_key(MARKOV_RUN_KEY))
+    if result is None:
+        with st.spinner("Fitting and scoring the chain…"):
+            result = markov_walk_forward(
+                returns, horizon=int(horizon), states=int(states),
+                warmup=int(markov_train), max_steps=40,
+            )
+            result["states"] = int(states)
+            result["chance"] = 1.0 / float(states)
+        st.session_state[state_key(MARKOV_RUN_KEY)] = result
+
+    if not result.get("steps"):
+        st.warning(result.get("note") or "No step could be scored on this archive.")
+        hint(
+            "<b>What to try:</b> lower <i>Training bars (% of bars)</i> so the "
+            "walk-forward has bars left to score, or shorten <i>Projection bars</i>."
+        )
+        return
+
+    w1, w2, w3 = st.columns(3)
+    w1.metric(
+        "hit rate", "{:.1%}".format(float(result["hit_rate"])),
+        help="Share of steps whose most likely state was the state that happened.",
+        border=True,
+    )
+    w2.metric(
+        "chance", "{:.1%}".format(float(result["chance"])),
+        help="1 / states. The floor any chain this fine has to clear — not 50%.",
+        border=True,
+    )
+    w3.metric(
+        "steps", "{:,}".format(int(result["steps"])),
+        help="Independent predictions: consecutive steps share no bar.",
+        border=True,
+    )
+
+    st.plotly_chart(
+        build_markov_walk_forward_figure(result),
+        width='stretch', key="markov_walk_forward", config=chart_config(),
+    )
+
+    hit_rate = float(result["hit_rate"])
+    chance = float(result["chance"])
+    if hit_rate <= chance:
+        st.error(
+            "**The chain does no better than guessing.** {:.1%} against a chance of "
+            "{:.1%} over {} steps. A chain that remembers the last bar's bucket has "
+            "found no usable persistence in this archive — which is the null result "
+            "this tab exists to produce.".format(hit_rate, chance, result["steps"])
+        )
+        hint(
+            "<b>Read this beside <i>Backtest</i>.</b> If the matcher's lift there is "
+            "no better than this line, the shape being matched is not carrying "
+            "information the last bar did not already carry."
+        )
+    else:
+        st.success(
+            "**{:.1%} against a chance of {:.1%}** over {} steps — the chain beats "
+            "guessing on this archive. That is a low bar: it says the return series "
+            "has one-bar persistence, not that a pattern match adds anything. Compare "
+            "it with the <i>Backtest</i> tab before reading either as an edge.".format(
+                hit_rate, chance, result["steps"])
+        )
+
+    rows = [{
+        "step": row["step"],
+        "bar": row["index"],
+        "predicted state": row["predicted_state"],
+        "actual state": row["actual_state"],
+        "p(predicted)": "{:.2%}".format(float(row["p_predicted"])),
+        "expected return": _markov_return_label(row["expected_return"]),
+        "hit": "yes" if row["hit"] else "no",
+    } for row in result["rows"]]
+    with st.expander("Every step", icon=HELP_ICON):
+        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
+        hint(
+            "Each row is one out-of-sample prediction. <i>Bar</i> is the index the "
+            "step was scored from; the fit behind it ended strictly before that bar."
         )
 
 
@@ -9223,6 +9843,12 @@ def main() -> None:
             render_scan_tab(pipe, symbol)
         with tabs[TAB_ORDER.index("Backtest")]:
             st.info("Backtesting is disabled until the pipeline is ready.")
+        with tabs[TAB_ORDER.index("Markov")]:
+            # A stub rather than a call: the chain is fitted on this pipeline's own
+            # returns, and this branch is entered *because* that archive is too thin
+            # to form a window.  Rendering the real tab here would draw a uniform
+            # matrix under an error, which reads as a fitted model.
+            st.info("The Markov chain is disabled until the pipeline is ready.")
         with tabs[TAB_ORDER.index("Panel")]:
             # The panel reads its own archive, not this pipeline, so it stays usable
             # even when the fetched ticker is too thin to form a window.  Gating it on
@@ -9349,11 +9975,9 @@ def main() -> None:
     # ``default=DEFAULT_TAB`` opens the page on Projection -- the fixed reference.
     # Stated explicitly rather than left to ``TAB_ORDER[0]``; see ``DEFAULT_TAB``.
     #
-    # ``key=tabs_key()`` is what lets a ticker switch send the reader back to
-    # *Projection*: ``reset_query_state`` bumps the generation, a new key is a new block
-    # id, and a new block id is the one situation in which ``default`` is honoured.
-    # See ``TABS_KEY``.
-    tabs = st.tabs(list(TAB_ORDER), default=get_default_tab(), key=tabs_key())
+    # ``key=tabs_key()`` was previously used to control tab persistence, but
+    # Streamlit 1.50+ does not accept the ``key`` argument for st.tabs().
+    tabs = st.tabs(list(TAB_ORDER), default=get_default_tab())
 
     # Unpacked by *name* rather than positionally.  ``TAB_ORDER`` had gained "Panel"
     # without the positional six-way unpack below being updated, which raised
@@ -9369,6 +9993,7 @@ def main() -> None:
     tab_panel = tab_by_name["Panel"]
     tab_quality = tab_by_name["Quality"]
     tab_backtest = tab_by_name["Backtest"]
+    tab_markov = tab_by_name["Markov"]
     tab_scan = tab_by_name["Scan"]
 
     with tab_price:
@@ -9691,6 +10316,18 @@ def main() -> None:
 
     with tab_backtest:
         render_backtest_tab(pipe)
+
+    with tab_markov:
+        # Appended last, and rendered last, for the reason ``TAB_ORDER`` records: a
+        # chart inserted before this point would renumber every chart after it and
+        # silently drop the Forecast tab's live brush selection.
+        #
+        # **The Price pipeline, not the Forecast one.**  This tab is the null
+        # hypothesis for the instrument the page is titled with, which is the same
+        # archive *Backtest* above it reads -- the two are meant to be compared, and
+        # comparing a chain fitted on one ticker against a matcher run on another
+        # would be a comparison of nothing.
+        render_markov_tab(pipe, symbol)
 
     # The caveat lives at the foot of the page rather than above the tabs, where it
     # would push the charts down on every tab instead of only the one it concerns.

@@ -1691,6 +1691,10 @@ class PanelStore:
         stored_fp = self._file_fingerprint(path) if exists else None
         incoming_fp = fingerprint(clean)
 
+        # final and keep are used after the if/else block; initialise them to clean
+        final = clean
+        keep = [c for c in final.columns if c in (*OHLCV, "timestamp", "ticker", "session")]
+
         if exists and stored_fp is not None and stored_fp == incoming_fp:
             out.sessions_unchanged = len(clean)
             return out

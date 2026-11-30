@@ -114,14 +114,16 @@ window.renderChart = function (fig, height) {
 
   // If plotly never loaded, everything below throws on `Plotly.newPlot` and the panel
   // is left as an empty box -- indistinguishable, to the reader, from a bug in the
-  // figure. Say so in words instead. The usual cause is the script being served
-  // Streamlit's HTML shell rather than JavaScript (a wrong path, or
-  // `server.enableStaticServing` off), which fails silently at the network layer.
+  // figure. Say so in words instead. The bundle is inlined into this document, so the
+  // usual cause is no longer a missing or mis-typed static file: it is the inline
+  // script being blocked (a Content-Security-Policy without 'unsafe-inline') or the
+  // bundle itself failing to parse.
   if (typeof Plotly === 'undefined') {
     el.innerHTML =
       '<div style="padding:12px;font:14px system-ui,sans-serif;color:#b3261e">' +
-      'plotly.js did not load, so this chart cannot be drawn. Check that ' +
-      'server.enableStaticServing is enabled and static/plotly.min.js is served.</div>';
+      'plotly.js did not load, so this chart cannot be drawn. The bundle is inlined ' +
+      'into this panel; check that no Content-Security-Policy blocks inline scripts ' +
+      'and that static/plotly.min.js is a complete bundle.</div>';
     return;
   }
 

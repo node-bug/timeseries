@@ -132,6 +132,36 @@ renders every body on every pass.
 The maths lives in `src/timeseries/progression.py`; the tab is `render_progression_tab`
 in `app.py`.
 
+### The Markov tab: the null hypothesis
+
+Every other tab asks what the **shape** of the tape implies. The Markov tab asks what
+it implies if shape is thrown away entirely — if all that is remembered is which of
+eight quantile return buckets the previous bar fell into.
+
+That is the point of it. A pattern match is only interesting next to the simplest thing
+that could have produced the same number, and this is that thing, written down as its
+own forecast rather than as a claim in prose. If the matcher's out-of-sample lift on
+*Backtest* is no better than this chain's walk-forward hit rate, the shape being
+matched is not carrying information the last bar did not already carry.
+
+**No peeking, structurally.** The chain is fitted on a training prefix you choose as a
+share of the archive, the live return is the bar at that boundary, and the
+walk-forward driver re-fits on `returns[:i]` at every step rather than once. There is
+no code path by which a later bar reaches the fit.
+
+**A baseline beside every number.** The forecast is drawn beside the chain's own
+stationary distribution — the "ignore the current state entirely" control — and the
+walk-forward chart's chance line is $1/\text{states}$, not a flat 50%. An eight-way
+prediction guesses right an eighth of the time.
+
+**Too few bars is a verdict.** Below 200 training bars the model reports
+*insufficient* and withholds the forecast: a transition matrix estimated from a
+handful of bars is mostly zeros, and a mostly-zero matrix propagates to a confident
+one-hot forecast.
+
+The engine is `src/timeseries/markov.py`; the tab is `render_markov_tab` in `app.py`,
+appended last in `TAB_ORDER` so no existing chart's element id moves.
+
 ### The resolution is chosen once, when the app opens
 
 The app asks before it builds anything:

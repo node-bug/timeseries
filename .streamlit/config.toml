@@ -1,11 +1,16 @@
 # Streamlit app configuration.
 #
-# `server.enableStaticServing` serves the app's `static/` directory over HTTP. The Price
-# tab's lower chart is a custom iframe component that loads plotly.js from that
-# directory, so without this the script 404s into Streamlit's SPA shell (an HTML
-# document served with a 200) and the panel renders as an empty box -- the second chart
-# silently disappears. The vendored bundle is ~4.8 MB, comfortably under Streamlit's
-# 1 GB folder cap and 200 MB per-file cap, so serving it stays enabled.
+# `server.enableStaticServing` serves the app's `static/` directory over HTTP. The
+# `tz_detector` component and the Price tab's `clamped_pan_chart.html` template both
+# live there, so without this they 404 into Streamlit's SPA shell (an HTML document
+# served with a 200) and the affected panel silently disappears.
+#
+# Note this flag is *not* what makes plotly.js load. Streamlit's static route serves
+# any file whose extension is outside `SAFE_APP_STATIC_FILE_EXTENSIONS` as
+# `Content-Type: text/plain` with `X-Content-Type-Options: nosniff`, and `.js` is not
+# in that allow-list -- so a `<script src="...plotly.min.js">` is refused by the
+# browser's strict MIME checking no matter what this flag says. The bundle is therefore
+# inlined into the panel document; see `render_clamped_pan_chart` in app.py.
 #
 # Files are served under `/app/static/<filename>`, not `/static/<filename>`.
 [server]

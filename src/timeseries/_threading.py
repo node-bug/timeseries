@@ -28,6 +28,20 @@ with a global symbol scope.  Once it is, numba's default layer priority
 (``tbb``, ``omp``, ``workqueue``) picks ``omp`` automatically -- no environment
 variable and no ``DYLD_LIBRARY_PATH`` are required.
 
+The vendored runtime is an older LLVM OpenMP (API 5.0) than numba's ``omppool`` was
+built against, and ``omppool`` still calls the retired ``omp_set_nested`` entry point
+when it sizes its pool.  That call is honoured, but the runtime prints a notice on
+stderr every time it is made::
+
+    OMP: Info #276: omp_set_nested routine deprecated, please use omp_set_max_active_levels instead.
+
+It is one line per process, it is not a warning about anything this project does, and
+it cannot be silenced from Python -- the message is written by the C runtime before
+any Python-level configuration is read.  ``KMP_WARNINGS=false`` is the runtime's own
+switch for exactly this class of notice, so it is set (before the library loads, since
+the runtime reads its environment at first use) rather than leaving the line to be
+mistaken for a fault in the app.
+
 ``libomp`` is preloaded *before* the first parallel region launches.  Numba resolves
 and caches its threading layer lazily, on the first ``parallel=True`` call, so the
 preload has to happen before then; after that point the choice is locked in and the
@@ -43,6 +57,7 @@ app fails to start.
 from __future__ import annotations
 
 import ctypes
+import os
 import platform
 from pathlib import Path
 from typing import Optional
@@ -60,6 +75,18 @@ VENDORED_LIBOMP = Path(__file__).resolve().parent / "_vendor" / "libomp.dylib"
 # Set once the preload has been attempted, so the (idempotent) work is done once.
 _PRELOAD_ATTEMPTED = False
 _VENDORED_LOADED: Optional[str] = None
+
+
+def _silence_libomp_notices() -> None:
+    """Turn off the OpenMP runtime's own stderr notices.
+
+    ``omppool`` calls ``omp_set_nested``, which the vendored runtime still honours but
+    announces on stderr (``OMP: Info #276: ... deprecated ...``).  ``KMP_WARNINGS`` is
+    the runtime's switch for these notices; it is read when the runtime initialises, so
+    it has to be set before the library is preloaded.  An existing value is left alone
+    -- an operator who asked for the warnings still gets them.
+    """
+    os.environ.setdefault("KMP_WARNINGS", "false")
 
 
 def _preload_vendored_libomp() -> Optional[str]:
@@ -100,6 +127,7 @@ def preload_threaded_runtime() -> Optional[str]:
         return _VENDORED_LOADED
 
     _PRELOAD_ATTEMPTED = True
+    _silence_libomp_notices()
     _VENDORED_LOADED = _preload_vendored_libomp()
     return _VENDORED_LOADED
 

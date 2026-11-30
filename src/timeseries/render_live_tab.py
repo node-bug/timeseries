@@ -63,4 +63,7 @@ def render_live_tab(pipe: Pipeline, symbol: str) -> None:
     )
 
     # Requirement 4.3: Render using st.plotly_chart.
-    st.plotly_chart(fig, use_container_width=True)
+    # Use `config` (not direct kwargs) to avoid the Streamlit deprecation warning:
+    # "The keyword arguments have been deprecated and will be removed in a future
+    # release. Use `config` instead to specify Plotly configuration options."
+    st.plotly_chart(fig, config={"scrollZoom": False})

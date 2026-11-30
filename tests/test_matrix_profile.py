@@ -13,7 +13,9 @@ noise is worse than no matcher at all, because it looks more convincing.
 from __future__ import annotations
 
 import ctypes
+import os
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -572,3 +574,48 @@ def test_threading_layer_status_shape():
 
     assert set(status) == {"layer", "vendored_libomp", "libomp_loadable"}
     assert isinstance(status["libomp_loadable"], bool)
+
+
+def test_libomp_deprecation_notice_is_silenced():
+    """The vendored runtime must not print its ``omp_set_nested`` deprecation notice.
+
+    ``omppool`` calls the retired ``omp_set_nested`` entry point, which the vendored
+    LLVM OpenMP still honours but announces on stderr::
+
+        OMP: Info #276: omp_set_nested routine deprecated, ...
+
+    It is one line per process and harmless, but it lands in the same stream as the
+    real diagnostics -- so it reads as a fault in the app.  ``KMP_WARNINGS`` is the
+    runtime's own switch for these notices and is read at initialisation, which is why
+    the preload path has to set it rather than the app.
+    """
+    import subprocess
+    import sys
+
+    env = dict(os.environ)
+    env.pop("KMP_WARNINGS", None)
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in [str(Path(__file__).resolve().parents[1] / "src"), env.get("PYTHONPATH")]
+        if p
+    )
+    code = "\n".join([
+        "import timeseries;",
+        "import numpy as np;",
+        "from numba import njit, prange;",
+        "@njit(parallel=True)",
+        "def s(x):",
+        "    t = 0.0",
+        "    for i in prange(len(x)):",
+        "        t += x[i]",
+        "    return t",
+        "print(s(np.arange(10.0)))",
+    ])
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, env=env, timeout=300,
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "omp_set_nested" not in proc.stderr, (
+        "the OpenMP runtime printed its deprecation notice: {!r}".format(proc.stderr)
+    )
