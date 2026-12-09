@@ -58,6 +58,17 @@ from plotly.subplots import make_subplots  # noqa: E402
 # raising ("must not take the tab down"), which makes them silent by default.
 # Each one logs, so a failure that recurs on every rerun is visible in the server
 # log with its traceback instead of presenting as a mysteriously empty chart.
+#
+# ``basicConfig`` is called here, at the entry point, so those records actually
+# surface: without it, ``logger.debug`` calls are dropped by the default WARNING
+# level and only warnings reach the last-resort handler.  INFO keeps the debug
+# diagnostics available in the server log without flooding it; library modules
+# (``timeseries.store``/``sync``/``progression``) log through their own loggers
+# and inherit this configuration.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger(__name__)
 
 # --- Browser timezone detection ----------------------------------------------- #
@@ -127,7 +138,7 @@ MP.warm_up()
 # macOS the expected value is "omp"; anything else is worth knowing about.
 _THREADING_LAYER = MP.threading_layer_status().get("layer")
 if _THREADING_LAYER and _THREADING_LAYER != "omp":
-    print(f"[numba] threading layer: {_THREADING_LAYER} (not threadsafe)")
+    logger.warning("[numba] threading layer: %s (not threadsafe)", _THREADING_LAYER)
 
 ROLLING_WINDOW = 20           # rolling mean / 2-sigma band on the price chart
 
@@ -2374,8 +2385,8 @@ def chart_config(*, selectable: bool = False) -> Dict[str, Any]:
     ``True`` removes **pan2d as well**, and this is a bug fix rather than a policy
     choice.  Plotly's modebar buttons do not merely *act*, they *rebind the chart's
     interaction mode*: pressing Pan sets ``dragmode`` to ``"pan"``, and nothing puts
-    it back.  Measured against the plotly build this app ships
-    (``static/plotly.min.js``): after a ``relayout`` to pan, the mode stays ``"pan"``
+    it back.  Measured against the plotly.js bundle the installed ``plotly``
+    package ships: after a ``relayout`` to pan, the mode stays ``"pan"``
     until a ``react()`` re-renders the figure -- and Streamlit only re-sends a chart
     when its own state changes, so on an unchanged rerun the chart is left untouched
     and the pan sticks.
@@ -3342,8 +3353,12 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     #
     # Inlining sidesteps the content type entirely -- an inline script has no MIME
     # type to check -- and needs no server configuration, so it works on a stock
-    # deployment too.  The bundle is read from the app's own ``static/`` directory so
-    # there is still exactly one copy on disk and one place to update it.
+    # deployment too.  The bundle comes from the installed ``plotly`` package
+    # (``plotly.offline.get_plotlyjs``) rather than a vendored copy under
+    # ``static/``: the Python package already ships the matching JS bundle, so
+    # sourcing it there keeps the figure JSON and the renderer at the same
+    # version by construction, and keeps a 4.6 MB minified blob -- which Git's
+    # text filter would happily CRLF-collapse -- out of the repository.
     _REL_SRC = '<script src="plotly.min.js" charset="utf-8"></script>'
     if _REL_SRC not in template:
         st.warning(
@@ -3352,15 +3367,18 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
         st.plotly_chart(fig, width='stretch', key=key, config=chart_config())
         return
 
-    plotly_path = os.path.join(_HERE, "static", "plotly.min.js")
     try:
-        with open(plotly_path, encoding="utf-8") as fh:
-            plotly_bundle = fh.read()
-    except OSError:
-        # A missing bundle must not take the tab down; fall back to Streamlit's own
-        # (unclamped) chart, which draws without any of this.
+        from plotly.offline import get_plotlyjs
+
+        plotly_bundle = get_plotlyjs()
+    except Exception:  # noqa: BLE001 - a missing bundle must not take the tab down
+        # Fall back to Streamlit's own (unclamped) chart, which draws without any
+        # of this.
+        logger.warning("plotly.js bundle unavailable from the installed plotly "
+                       "package; pan clamp unavailable", exc_info=True)
         st.warning(
-            "Pan clamp unavailable: %s not found." % plotly_path
+            "Pan clamp unavailable: the plotly.js bundle could not be loaded "
+            "from the installed plotly package."
         )
         st.plotly_chart(fig, width='stretch', key=key, config=chart_config())
         return
@@ -9490,20 +9508,20 @@ def render_ticker_input(scope: str) -> Optional[str]:
     return st.session_state[ticker_key]
 
 
-def render_scope_ticker(scope: str, *, note: str = "") -> Optional[str]:
+def render_scope_ticker(scope: str, *, note_html: str = "") -> Optional[str]:
     """The ticker input, drawn where a tab needs a recovery control.
 
     There is one ticker for the whole page, in the sidebar.  This wrapper
     exists for the two places that must offer a way back when there is no
     archive to chart -- the no-ticker recovery page and the not-ready Price
     stub -- where returning early without a control would strand the reader.
-    ``note`` names the other tabs the same instrument feeds.  It is trusted
-    markup (both callers pass literals carrying ``<b>``), so it goes through
-    :func:`hint_html`; never pass data-derived text here.
+    ``note_html`` names the other tabs the same instrument feeds.  It is
+    trusted markup (both callers pass literals carrying ``<b>``), so it goes
+    through :func:`hint_html`; never pass data-derived text here.
     """
     ticker = render_ticker_input(scope)
-    if note:
-        hint_html(note)
+    if note_html:
+        hint_html(note_html)
     return ticker
 
 
@@ -9972,7 +9990,7 @@ def main() -> None:
             with recovery:
                 render_scope_ticker(
                     "price",
-                    note="Fetches <b>everything available</b>: 1-minute bars go back "
+                    note_html="Fetches <b>everything available</b>: 1-minute bars go back "
                          "~{} days and daily bars go back to the instrument's listing, "
                          "so there is no span to choose — the download always takes the "
                          "whole window.".format(F.MAX_1M_DAYS),
@@ -10105,7 +10123,7 @@ def main() -> None:
             # ticker is exactly the remedy the message should be pointing at.
             render_scope_ticker(
                 "price",
-                note="This instrument also drives <b>Quality</b> and "
+                note_html="This instrument also drives <b>Quality</b> and "
                      "<b>Backtest</b>. A more liquid symbol usually has more history.",
             )
         with tabs[TAB_ORDER.index("Projection")]:
