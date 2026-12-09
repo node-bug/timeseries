@@ -46,6 +46,30 @@ The dashboard and data download need extra packages:
 pip install -e ".[dev,app]"
 ```
 
+### Fresh clones: `data/` is not tracked
+
+The downloaded bar archives under `data/` (the 1-minute panel in
+`data/sp500_panel/`, the daily archive in `data/sp500_daily/`) are **local
+state, not source**, and are gitignored. A fresh clone therefore starts with
+no archive: the app's Fetch button still works (it holds bars in memory), and
+the test suite is self-contained — it builds synthetic session bars and skips
+the few checks that need a real archive when none is present.
+
+To build an archive on a fresh clone, run the downloaders (they create
+`data/` on write):
+
+```bash
+python scripts/download_sp500.py   # 1-minute panel, all constituents
+python scripts/download_daily.py   # daily archive, all constituents
+```
+
+One vendored binary *is* tracked despite the ignore rules:
+`src/timeseries/_vendor/libomp.dylib`, the OpenMP runtime that
+`src/timeseries/_threading.py` preloads on macOS. `.gitignore` ignores
+`*.dylib` generally but carries an explicit exception for this path — do not
+remove it, or a fresh macOS clone silently loses the preload and Numba falls
+back to the unsafe `workqueue` threading layer.
+
 ## Usage
 
 ```bash

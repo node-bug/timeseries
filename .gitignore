@@ -1,24 +1,37 @@
-# Dependencies
-node_modules/
-*.pids
-*.pid
-*.log
-*.tmp
+# Python virtual environments — never commit an interpreter or its packages.
+# (.venv/ is also self-ignored by the venv's own .gitignore, but .venv_test/
+# has none, which is how 557 files landed in bd05435c5 "markov tab".)
+.venv/
+.venv_test/
+venv/
+env/
+ENV/
 
-# Build outputs
-dist/
+# Python build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+*.egg
+.eggs/
 build/
-*.bundle.js
-*.bundle.js.map
+dist/
+*.so
 
-# Environment variables
+# Test / tool caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+coverage/
+
+# Environment / secrets
 .env
 .env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env.*.local
 
-# IDE
+# IDE / editor
 .vscode/
 .idea/
 *.swp
@@ -29,90 +42,44 @@ build/
 .DS_Store
 Thumbs.db
 
-# Logs and databases
+# Logs
 *.log
-*.sqlite
-*.db
 
-# Temporary files
-*.tmp
-*.temp
-
-# Package manager
-.npm
-.yarn
-.pnpm
-
-# Distribution
-coverage/
-*.lcov
-
-# Miscellaneous
+# Backups and patch leftovers
 *.bak
 *.orig
 *.rej
-
-# Python
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.Python
-env/
-venv/
-ENV/
-env.bak/
-
-# Java
-*.class
-*.jar
-*.war
-*.ear
-
-# C/C++
-*.o
-*.obj
-*.exe
-*.dll
-*.so
-*.dylib
-
-# Go
-go.mod
-go.sum
-go.work
-
-# Rust
-cargo.lock
-
-# JavaScript/TypeScript
-*.min.js
-*.min.css
-
-# Documentation
-doc/
-*.md
-
-# Test results
-junit.xml
-
-# Temporary files
-*.tmp
-*.temp
-
-# Backup files
-*.bak
 *.backup
 
-# Cache files
-*.cache
+# --------------------------------------------------------------------------- #
+# Data archives — downloaded bars are local state, not source.
+#
+# data/ held 31,881 tracked files (836 MB of Parquet/CSV) at the time of this
+# rule; every clone and checkout paid for them. The archives are rebuildable:
+# scripts/download_sp500.py and scripts/download_daily.py recreate data/ from
+# Yahoo (PanelStore creates the root on write), and the test suite builds its
+# own synthetic bars (tests/session_bars.py) and skips the checks that need a
+# real archive when it is absent. See README "Fresh clones".
+#
+# The whole tree is ignored rather than enumerating *.parquet/*.csv so that a
+# new archive layout cannot silently re-enter the index.
+# --------------------------------------------------------------------------- #
+data/
 
-# System files
-System Volume Information
+# Atomic-write leftovers and lock files inside the archives. Covered by the
+# data/ rule above today; spelled out so they stay ignored if data/ is ever
+# narrowed to specific subdirectories.
+manifest.csv.tmp.*
+manifest.csv.lock
+*.tmp.*
 
-# Git
-.git
-.gitignore
-.gitattributes
-.gitmodules
-data/sp500_daily/manifest.csv
+# --------------------------------------------------------------------------- #
+# Vendored native library — the one *.dylib that MUST be tracked.
+#
+# src/timeseries/_threading.py preloads this file (conda-forge llvm-openmp)
+# before Numba resolves its threading layer; without it a fresh macOS clone
+# silently falls back to the unsafe "workqueue" layer. The generic *.dylib
+# rule below would ignore it, so this exception must stay below it.
+# --------------------------------------------------------------------------- #
+*.dylib
+!src/timeseries/_vendor/libomp.dylib
