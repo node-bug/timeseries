@@ -28,7 +28,9 @@ Run with::
 
 from __future__ import annotations
 
+import html
 import json
+import logging
 import os
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -51,6 +53,12 @@ import plotly.express as px  # noqa: E402
 import streamlit as st  # noqa: E402
 import streamlit.components.v1 as stc  # noqa: E402
 from plotly.subplots import make_subplots  # noqa: E402
+
+# The tab-level ``except Exception`` guards below deliberately degrade instead of
+# raising ("must not take the tab down"), which makes them silent by default.
+# Each one logs, so a failure that recurs on every rerun is visible in the server
+# log with its traceback instead of presenting as a mysteriously empty chart.
+logger = logging.getLogger(__name__)
 
 # --- Browser timezone detection ----------------------------------------------- #
 # Streamlit's session-state mechanism exposes the browser's timezone through a
@@ -1740,7 +1748,29 @@ def inject_css() -> None:
 
 
 def hint(text: str) -> None:
-    """One-line grey explanatory note, used under a control or a chart."""
+    """One-line grey explanatory note, used under a control or a chart.
+
+    ``text`` is escaped: it is rendered with ``unsafe_allow_html`` (the
+    ``tp-hint`` styling needs it), so anything interpolated into it -- a fetch
+    error, a symbol, a note built from data -- must not be able to inject
+    markup.  Markdown such as ``**bold**`` still renders, because escaping
+    ``<``, ``>`` and ``&`` leaves it untouched.  Copy that deliberately carries
+    HTML (``<b>``, ``<i>``, ``<code>``, ``<br>``) belongs on :func:`hint_html`,
+    whose name is the warning.
+    """
+    st.markdown('<p class="tp-hint">%s</p>' % html.escape(text, quote=False),
+                unsafe_allow_html=True)
+
+
+def hint_html(text: str) -> None:
+    """Like :func:`hint`, but ``text`` is trusted markup, inserted unescaped.
+
+    Only for literal copy written in this file.  Never pass anything derived
+    from data -- a fetch error, a symbol, a file path -- because it lands in
+    ``unsafe_allow_html`` verbatim.  Interpolated values inside trusted copy
+    must already be plain numbers or fixed strings from this file's own
+    constants.
+    """
     st.markdown('<p class="tp-hint">%s</p>' % text, unsafe_allow_html=True)
 
 
@@ -3204,10 +3234,12 @@ def static_serving_enabled() -> bool:
         from streamlit import config as _st_config
 
         return bool(_st_config.get_option("server.enableStaticServing"))
-    except Exception:
+    except Exception:  # noqa: BLE001 - an unreadable option must not break the chart
         # Option missing or config unavailable. Assume the app can serve its own assets:
         # attempting the component still produces a chart if the assets really are
         # reachable, and the iframe is self-contained apart from the one script tag.
+        logger.debug("static serving option unreadable; assuming enabled",
+                     exc_info=True)
         return True
 
 
@@ -3241,13 +3273,12 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     entirely client-side, which is what a pan should be anyway, and is why this is
     affordable at all.
 
-    The panel is delivered as an HTML *document* through ``components.v1.html``, which
-    Streamlit routes into the frame's ``srcdoc``.  The URL-taking
-    ``components.v1.iframe`` is the wrong tool for it despite the near-identical name:
-    handing it HTML puts a ~1 MB document into the element's ``src`` attribute, the
-    browser resolves that as a relative path against the app root, and the frame
-    silently loads Streamlit's SPA shell instead of this document and renders as an
-    empty box.  See the call site for the full account.
+    The panel is delivered as an HTML *document* through ``st.iframe``, which
+    routes a non-URL string into the frame's ``srcdoc``.  Handing the document to
+    a URL-taking embed instead puts a ~1 MB document into the element's ``src``
+    attribute, the browser resolves that as a relative path against the app root,
+    and the frame silently loads Streamlit's SPA shell instead of this document
+    and renders as an empty box.  See the call site for the full account.
 
     plotly.js is **inlined** into that document rather than linked with a
     ``<script src>``.  Streamlit's static route serves anything whose extension is not
@@ -3353,17 +3384,18 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
                  "<script>window.renderChart(%s, %d);</script></body>"
                  % (json.dumps(spec), height))
     )
-    # Delivered through ``components.v1.html``, NOT ``components.v1.iframe``.  The two
-    # are siblings, not synonyms, and the difference was an entire bug this panel had:
-    # ``components.v1.iframe(src=...)`` takes a **URL** and puts it in the element's
-    # ``src`` attribute, whereas an HTML document has to go in ``srcdoc``.  Passing
-    # this component's HTML to the URL-taking form therefore handed the browser an
-    # ~1 MB "URL" starting ``<!DOCTYPE html>``, which it resolved as a *relative* path
-    # against the app root.  That path does not exist, so it fell through to the SPA
-    # catch-all and the frame loaded **Streamlit's own HTML shell** -- a 200, a
-    # text/html, and a completely unrelated document.  ``renderChart`` was never
-    # defined in it, the plotly.js tag never executed, and the panel was an empty box
-    # of exactly the right size.
+    # Delivered through ``st.iframe`` with the document as its argument.  The
+    # distinction that matters is document-vs-URL, and ``st.iframe`` makes it by
+    # inspection: a string that is not a URL, a ``/``-prefixed path or an existing
+    # file is treated as raw HTML and routed to the frame's ``srcdoc``, so this
+    # document *is* the frame's document.  The failure this guards against is the
+    # one this panel already had once: handing the document to a URL-taking embed
+    # put a ~1 MB "URL" starting ``<!DOCTYPE html>`` into the element's ``src``
+    # attribute, the browser resolved it as a relative path against the app root,
+    # that path fell through to the SPA catch-all, and the frame loaded
+    # **Streamlit's own HTML shell** -- a 200, a text/html, and a completely
+    # unrelated document in which ``renderChart`` was never defined and the panel
+    # was an empty box of exactly the right size.
     #
     # That failure is invisible from Python, which is why it survived so long: the
     # proto marshalled without complaint, the server answered 200 for every request,
@@ -3371,24 +3403,16 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
     # chart belongs.  Confirming it in the browser is the only way to see it --
     # the element's ``src`` attribute literally began ``<!DOCTYPE html>``.
     #
-    # ``components.v1.html`` takes the *document* and routes it to ``srcdoc``, so the
-    # distinction is made by the API itself rather than by a string check that a
-    # comment could defeat.
-    #
-    # Two settings worth stating, because they are deliberate:
-    #
-    # * ``height`` is an explicit pixel count, because the frame must match the figure
-    #   exactly.  The default is ``"content"``, which would let a mis-measured document
-    #   resize the panel and break the two-chart alignment.
-    # * ``scrolling=False`` keeps a scrollbar that never needs one from appearing.  The
-    #   template is sized to its content (``html, body { height: 100% }`` on a
-    #   full-width chart), so this is cosmetic rather than a layout fix.
-    from streamlit.components.v1 import html as _html
-    _html(
-        html=doc,
+    # ``height`` is an explicit pixel count, because the frame must match the figure
+    # exactly.  The default is ``"content"``, which would let a mis-measured document
+    # resize the panel and break the two-chart alignment.  ``st.iframe`` has no
+    # ``scrolling`` switch (it always allows it); the template is sized to its
+    # content (``html, body { height: 100% }`` on a full-width chart), so no
+    # scrollbar appears in practice.
+    st.iframe(
+        doc,
         width="stretch",
         height=height + 12,
-        scrolling=False,
     )
 
 
@@ -3567,8 +3591,8 @@ def forecast_path_for(
     try:
         result = pipe.match(query, k=int(k),
                             amplitude_weight=float(amplitude_weight))
-    except Exception as e:
-        print(f"DEBUG: pipe.match failed with {e}")
+    except Exception:  # noqa: BLE001 - a failed match is a missing chart, not a dead page
+        logger.warning("pipe.match failed; forecast path unavailable", exc_info=True)
         return None
 
     if not result.matches:
@@ -3638,6 +3662,8 @@ def panel_forecast_path_for(
             amplitude_weight=float(amplitude_weight),
         )
     except Exception:  # noqa: BLE001 - a failed panel search must not take the tab down
+        logger.warning("panel search failed; pooled forecast path unavailable",
+                       exc_info=True)
         return None
 
     if not result.matches:
@@ -3663,6 +3689,7 @@ def panel_forecast_path_for(
             distances={t: np.asarray(v, dtype=float) for t, v in dists.items()},
         )
     except Exception:  # noqa: BLE001 - a failed aggregation is not a failed page
+        logger.warning("pooled forecast aggregation failed", exc_info=True)
         return None
 
     if path is None:
@@ -4743,6 +4770,7 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
                 timeframe=_tf(),
             )
         except Exception as exc:  # noqa: BLE001 - surface any loader failure in the UI
+            logger.warning("live refresh failed for %s", symbol, exc_info=True)
             st.error("Could not refresh live data: {}".format(exc))
 
         # **The pinned moments are resolved against the *refreshed* pipeline.**
@@ -4890,6 +4918,8 @@ def _scan_one_ticker(
                                    write=False)
         frame = bars.frame
     except Exception:  # noqa: BLE001 - skip tickers that fail to load
+        logger.warning("scan fetch failed for %s; ticker skipped", ticker,
+                       exc_info=True)
         return None
 
     scan_pipe = pipeline_from_frame(
@@ -5078,6 +5108,8 @@ def _draw_scan_chart(
                                        write=False)
             frame = bars.frame
         except Exception:  # noqa: BLE001 - cannot refresh, keep showing what we have
+            logger.warning("scan refresh failed for %s; keeping cached tape", ticker,
+                           exc_info=True)
             frame = None
         if frame is not None:
             scan_pipe = pipeline_from_frame(
@@ -5254,6 +5286,7 @@ def progression_sweep_for(
             amplitude_weight=float(amplitude_weight),
         )
     except Exception:  # noqa: BLE001 - a failed sweep is a missing chart, not a dead page
+        logger.warning("progression sweep failed", exc_info=True)
         return None
 
 
@@ -5495,7 +5528,7 @@ def render_progression_section(
         st.info("This archive is too short to sweep any lookback length.")
         return
 
-    hint(
+    hint_html(
         "Each trace asks the same question about the <b>same moment</b> at a "
         "different lookback: the archive's most recent <i>L</i> bars are matched "
         "against its own history, and the matched windows' forward paths are "
@@ -5521,7 +5554,7 @@ def render_progression_section(
         st.warning(
             "No projection could be built for any lookback length on this archive."
         )
-        hint(
+        hint_html(
             "Matching needs at least a window's worth of bars after cleaning, and "
             "every lookback here needs enough history *behind* it to compare "
             "against. **What to try:** check the <b>Quality</b> tab for how many "
@@ -5539,7 +5572,7 @@ def render_progression_section(
     st.plotly_chart(fig, width='stretch', key="progression_paths",
                     config=chart_config())
 
-    hint(
+    hint_html(
         "The dashed line is where the <b>projection</b> starts. To its left is the "
         "real tape — the archive's most recent bars, rebased to the last close so "
         "it meets the projections at zero. To its right is what the matched "
@@ -5734,7 +5767,7 @@ def _render_forecast_path(pipe: Pipeline, symbol: str, *, length: int, horizon: 
             "No forecast path could be built from the most recent **{}** bars of this "
             "archive.".format(length)
         )
-        hint(
+        hint_html(
             "This chart matches the archive's own last window rather than the one you "
             "brushed, and it needs every one of its {} matches to have **{} further "
             "bars** of real history after it — the archive has to be long enough for "
@@ -5760,7 +5793,7 @@ def _render_forecast_path(pipe: Pipeline, symbol: str, *, length: int, horizon: 
     )
     st.plotly_chart(fig, width='stretch', key="forecast_path", config=chart_config())
 
-    hint(
+    hint_html(
         "The dashed line is where the <b>projection</b> starts — the first bar that "
         "belongs to the projection alone. To its left is the real tape: the archive's "
         "most recent {} bars, ending on the bar the projection was measured from. "
@@ -5770,7 +5803,7 @@ def _render_forecast_path(pipe: Pipeline, symbol: str, *, length: int, horizon: 
         "disagreed, and that disagreement is the most useful thing on this chart."
         .format(length, path.n_matches, path.horizon, path.n_matches)
     )
-    hint(
+    hint_html(
         "<b>This chart is deliberately independent of your brush.</b> It always asks "
         "about the archive's own most recent {} bars and always uses {} matches, so it "
         "stays put while you explore other windows on the <i>Price</i> tab. The "
@@ -5844,6 +5877,7 @@ def _render_panel_forecast_path(pipe: Pipeline, symbol: str, *, length: int,
     try:
         vector = np.stack([M.zscore(vec[:, c]) for c in range(vec.shape[1])], axis=-1)
     except Exception:  # noqa: BLE001 - an unusable vector is not a failed page
+        logger.warning("could not build cross-sectional query vector", exc_info=True)
         st.info("The cross-sectional chart could not read this symbol's features.")
         return
 
@@ -5968,6 +6002,7 @@ def _panel_price_span(bundle: Dict[str, Any]) -> str:
                 if np.isfinite(value) and value > 0:
                     prices.append(value)
     except Exception:  # noqa: BLE001 - a caption is not worth an exception
+        logger.debug("price-span caption unavailable", exc_info=True)
         return "different symbols"
     if not prices:
         return "different symbols"
@@ -6045,7 +6080,7 @@ def _forecast_brush_chart(pipe: Pipeline, symbol: str, n: int) -> Optional[Tuple
     """
     st.divider()
     st.subheader("Forecast a window you choose")
-    hint(
+    hint_html(
         "Drag a box across the chart below to pick the window to forecast. The chart "
         "underneath answers *what usually followed a window shaped like that one*, at "
         "the same **Projection bars** you set on the <b>Projection</b> tab."
@@ -6726,7 +6761,7 @@ def _render_forecast_evidence(pipe: Pipeline, out: Optional[Dict[str, Any]],
     forecasts: List[Any] = out.get("forecasts", [])
     if not forecasts:
         st.warning("No forecasts were produced.")
-        hint(
+        hint_html(
             "**What to try:** raise <i>k matches</i> and <i>Min matches for evidence</i> "
             "in the sidebar, move the query away from the end of the archive so more "
             "matched windows have a full forward horizon, or check the <b>Quality</b> "
@@ -6794,7 +6829,7 @@ def _render_forecast_evidence(pipe: Pipeline, out: Optional[Dict[str, Any]],
             "non-overlap suppression, so k must clear the minimum before any mean, "
             "interval or p-value is meaningful. Raise **k** in the sidebar."
         )
-        hint(
+        hint_html(
             "<b>Three ways to fix a grey row, cheapest first:</b><br>"
             "1. Raise <b>k matches</b> in the sidebar — needs to reach "
             "<i>Min matches for evidence</i> (default 30).<br>"
@@ -7254,6 +7289,8 @@ def cross_sectional_match(pipe: Pipeline, symbol: str, start_idx: int,
         vec = np.asarray(matrix[int(start_idx):int(stop_idx)], dtype=float)
         vector = np.stack([M.zscore(vec[:, c]) for c in range(vec.shape[1])], axis=-1)
     except Exception:  # noqa: BLE001 - a broken archive must not break the page
+        logger.warning("panel archive unreadable in cross_sectional_match",
+                       exc_info=True)
         return None
 
     length = int(stop_idx) - int(start_idx)
@@ -7264,7 +7301,8 @@ def cross_sectional_match(pipe: Pipeline, symbol: str, start_idx: int,
             total = float(np.nansum(r[int(start_idx):int(stop_idx)]))
             if np.isfinite(total):
                 q_move = total
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - the query move is cosmetic beside the match
+        logger.debug("query move unavailable", exc_info=True)
         q_move = None
 
     # The query's own clock span, for the §M self-match guard.  **Only when the
@@ -7278,6 +7316,8 @@ def cross_sectional_match(pipe: Pipeline, symbol: str, start_idx: int,
             t0 = stamps.iloc[int(start_idx)]
             t1 = stamps.iloc[int(stop_idx) - 1]
         except Exception:  # noqa: BLE001 - a bad stamp is not a reason to fail
+            logger.debug("query clock span unavailable; self-match guard skipped",
+                         exc_info=True)
             t0 = t1 = None
 
     signature = "|".join(str(x) for x in (
@@ -7293,6 +7333,7 @@ def cross_sectional_match(pipe: Pipeline, symbol: str, start_idx: int,
             str(symbol) if t0 is not None else None,
         )
     except Exception:  # noqa: BLE001 - a failed panel search is not a failed page
+        logger.warning("cached panel search failed", exc_info=True)
         return None
     return {"result": result, "search": search, "length": length, "symbol": symbol,
             "self_excluded": bool(t0 is not None)}
@@ -7377,7 +7418,7 @@ def render_panel_tab() -> None:
     if not os.path.isdir(root):
         st.info("No **{}** multi-ticker archive found at `{}`.".format(
             active_label().lower(), where))
-        hint(
+        hint_html(
             "Build it first:<br>"
             "<code>python scripts/{script}</code><br><br>"
             "That fetches every current S&P 500 constituent (503 symbols, sector "
@@ -7410,8 +7451,9 @@ def render_panel_tab() -> None:
             search = load_panel_search(panel_root_for())
             panel = search.panel
         except Exception as exc:  # noqa: BLE001 - surface any archive failure in the UI
+            logger.warning("panel archive unreadable", exc_info=True)
             st.error("Could not read the panel archive: {}".format(exc))
-            hint(
+            hint_html(
                 "Re-run <code>python scripts/{0}</code>, then reload. ".format(
                     download_script_name()
                 ) +
@@ -7425,7 +7467,7 @@ def render_panel_tab() -> None:
             "The archive holds {} ticker with too few bars to form a search window. "
             "A cross-sectional search needs at least two.".format(len(panel))
         )
-        hint(
+        hint_html(
             "Each ticker needs at least a window-length plus the ~20-bar feature "
             "warm-up. Add more tickers, or more sessions:"
             "<br><code>python scripts/{} --incremental</code>".format(
@@ -7564,7 +7606,7 @@ def render_panel_tab() -> None:
     result = out["result"]
     if not result.matches:
         st.warning("No window in the panel matched closely enough to report.")
-        hint(
+        hint_html(
             "Every window is scored, so an empty result means the archive is too thin "
             "to contain anything resembling this query. Add sessions with "
             "<code>--incremental</code>."
@@ -7608,6 +7650,7 @@ def render_panel_tab() -> None:
         try:
             st.dataframe(search.store.coverage(), width='stretch', hide_index=True)
         except Exception as exc:  # noqa: BLE001 - diagnostics must never break the tab
+            logger.warning("archive coverage unreadable", exc_info=True)
             st.caption("Could not read coverage: {}".format(exc))
 
     # ---- The two ranks ---------------------------------------------------- #
@@ -7672,7 +7715,7 @@ def render_panel_tab() -> None:
             "had a full forward horizon behind them (§E).".format(
                 len(greyed), len(forecasts), int(min_matches))
         )
-        hint(
+        hint_html(
             "Raise <b>Max matches</b> and <b>Max per ticker</b> above, and pick a query "
             "away from the newest bars — a window at the end of the archive has no data "
             "after it, so its forward return does not exist. The threshold itself is the "
@@ -7972,7 +8015,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
                  "edge, however good the point estimate looks.",
         )
 
-    hint(
+    hint_html(
         "At each step the matcher sees bars `[0, i)` <b>only</b> — it cannot peek at "
         "the outcome it is about to be scored against. It predicts the direction of the "
         "return over `[i, i + horizon)`, is scored against what actually happened, then "
@@ -8035,7 +8078,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
     if not n:
         st.error("The backtest produced no predictions. Check that warm-up leaves "
                  "enough history for a window plus a horizon.")
-        hint(
+        hint_html(
             "<b>What to try:</b> lower <i>Warm-up bars</i> (it must leave at least one "
             "window of {0} bars plus <i>Horizon</i> = {1} bars), or shorten <i>Horizon</i>. "
             "If warm-up × 2 already exceeds the archive size, no step can ever fire."
@@ -8110,7 +8153,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
                 d["baseline_accuracy"],
             )
         )
-        hint(
+        hint_html(
             "<b>What this does and does not mean.</b> It does not mean the code is "
             "broken — it means the forecast did not clear a random baseline, which is "
             "the most common outcome for pattern matching on a single asset's intraday "
@@ -8140,7 +8183,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
             "than an optimistic zero.".format(
                 active_label().lower(), SYMBOL_FOR_HELP[0])
         )
-        hint(
+        hint_html(
             "<b>Fix it:</b> set <i>Round-trip fee</i> to at least 1.0 bps and re-run. "
             "Without a fee this harness deliberately refuses to report a net return, "
             "rather than implying a frictionless one."
@@ -8453,7 +8496,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
     to avoid and one no exception would report.
     """
     st.subheader("Markov chain — the null hypothesis")
-    hint(
+    hint_html(
         "Every other tab asks what the <b>shape</b> of the tape implies. This one asks "
         "what it implies if shape is thrown away: all that is remembered is which of "
         "{} return buckets the previous bar fell into. A match is only interesting "
@@ -8499,7 +8542,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
         )
 
     markov_train = markov_train_bars(train_pct, returns.size)
-    hint(
+    hint_html(
         "Fitted on the first <b>{:,}</b> of {:,} returns ({:.0f}%); the live bar is "
         "the one at that boundary. Nothing after it reaches the fit.".format(
             markov_train, returns.size,
@@ -8519,7 +8562,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
             "scores {} bars ahead — so no step could be scored.".format(
                 max(0, spare), int(horizon))
         )
-        hint(
+        hint_html(
             "<b>What to try:</b> lower <i>Training bars (% of bars)</i>, or shorten "
             "<i>Projection bars</i>. The chain itself is still fitted and charted "
             "below; only the out-of-sample run needs bars after the boundary."
@@ -8537,7 +8580,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
             "one-hot forecast.".format(
                 "; ".join(model.warnings) or "too few training bars")
         )
-        hint(
+        hint_html(
             "<b>What to try:</b> raise <i>Training bars (% of bars)</i>, lower "
             "<i>States</i>, or load a symbol with more history. The engine needs at "
             "least {} bars before it will call its own answer sufficient.".format(
@@ -8580,7 +8623,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
         )
     else:
         st.markdown("#### Forecast vs baseline")
-        hint(
+        hint_html(
             "Blue is where the chain puts the next {} bars from the state the live "
             "return fell in; grey is the chain's own <b>stationary distribution</b> — "
             "the \"ignore the current state\" control. A blue bar that barely differs "
@@ -8596,7 +8639,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
         )
 
     st.markdown("#### Transition matrix")
-    hint(
+    hint_html(
         "Rows are <i>where from</i>, columns <i>where to</i>. A row that is nearly "
         "uniform means the chain has no opinion from that state; a row that is nearly "
         "one-hot usually means it was estimated from very few bars."
@@ -8618,7 +8661,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
     )
 
     st.markdown("#### Walk-forward")
-    hint(
+    hint_html(
         "Re-fits the chain at every step on <code>returns[:i]</code> and scores it "
         "against the bar the outcome lands on, so no step is scored on a bar it fitted "
         "on. Steps are spaced by the horizon, so consecutive predictions share no bar."
@@ -8650,7 +8693,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
 
     if not result.get("steps"):
         st.warning(result.get("note") or "No step could be scored on this archive.")
-        hint(
+        hint_html(
             "<b>What to try:</b> lower <i>Training bars (% of bars)</i> so the "
             "walk-forward has bars left to score, or shorten <i>Projection bars</i>."
         )
@@ -8687,7 +8730,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
             "found no usable persistence in this archive — which is the null result "
             "this tab exists to produce.".format(hit_rate, chance, result["steps"])
         )
-        hint(
+        hint_html(
             "<b>Read this beside <i>Backtest</i>.</b> If the matcher's lift there is "
             "no better than this line, the shape being matched is not carrying "
             "information the last bar did not already carry."
@@ -8712,7 +8755,7 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
     } for row in result["rows"]]
     with st.expander("Every step", icon=HELP_ICON):
         st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-        hint(
+        hint_html(
             "Each row is one out-of-sample prediction. <i>Bar</i> is the index the "
             "step was scored from; the fit behind it ended strictly before that bar."
         )
@@ -8838,7 +8881,7 @@ def render_pattern_walk_forward_tab(pipe: Pipeline, symbol: str, *,
                  "library, so this controls runtime more than anything else.",
         )
 
-    hint(
+    hint_html(
         "At each step the matcher sees bars `[0, i)` <b>only</b> -- it cannot peek "
         "at the outcome it is about to be scored against. It predicts the "
         "direction of the return over `[i, i + horizon)`, is scored against what "
@@ -8878,7 +8921,7 @@ def render_pattern_walk_forward_tab(pipe: Pipeline, symbol: str, *,
 
     if not result.get("steps"):
         st.warning(result.get("note") or "No step could be scored on this archive.")
-        hint(
+        hint_html(
             "<b>What to try:</b> lower <i>Warm-up bars</i> so the walk-forward has "
             "bars left to score, or raise <i>Matches per step (k)</i>."
         )
@@ -8921,7 +8964,7 @@ def render_pattern_walk_forward_tab(pipe: Pipeline, symbol: str, *,
             "directional persistence in this archive.".format(
                 hit_rate, result["steps"])
         )
-        hint(
+        hint_html(
             "<b>Read this beside <i>Backtest</i>.</b> That tab attaches costs, lift "
             "and a permutation p-value to the same experiment; if it also fails "
             "to clear its baseline, the matcher has no edge here."
@@ -8945,7 +8988,7 @@ def render_pattern_walk_forward_tab(pipe: Pipeline, symbol: str, *,
     } for row in result["rows"]]
     with st.expander("Every step", icon=HELP_ICON):
         st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-        hint(
+        hint_html(
             "Each row is one out-of-sample prediction. <i>Bar</i> is the index the "
             "step was scored from; the search behind it ended strictly before "
             "that bar. A step with no prediction was skipped for too few "
@@ -9454,11 +9497,13 @@ def render_scope_ticker(scope: str, *, note: str = "") -> Optional[str]:
     exists for the two places that must offer a way back when there is no
     archive to chart -- the no-ticker recovery page and the not-ready Price
     stub -- where returning early without a control would strand the reader.
-    ``note`` names the other tabs the same instrument feeds.
+    ``note`` names the other tabs the same instrument feeds.  It is trusted
+    markup (both callers pass literals carrying ``<b>``), so it goes through
+    :func:`hint_html`; never pass data-derived text here.
     """
     ticker = render_ticker_input(scope)
     if note:
-        hint(note)
+        hint_html(note)
     return ticker
 
 
@@ -9974,6 +10019,8 @@ def main() -> None:
                     if not archived.empty:
                         bars = archived[archived["ticker"] == symbol].copy()
                 except Exception:  # noqa: BLE001 - fall through to a fresh fetch
+                    logger.warning("archived bars unreadable for %s; fetching fresh",
+                                   symbol, exc_info=True)
                     bars = None
             if bars is None or bars.empty:
                 bars = fetch_ticker_cached(symbol, timeframe=tf.key).frame
@@ -9981,8 +10028,9 @@ def main() -> None:
                 "{}@{}".format(symbol, tf.key), bars, active_length(), timeframe=tf
             )
         except Exception as exc:  # noqa: BLE001 - surface any loader failure in the UI
+            logger.warning("pipeline build failed for %s", symbol, exc_info=True)
             st.error("Could not build the pipeline for {}: {}".format(symbol, exc))
-            hint(
+            hint_html(
                 "The download succeeded but the bars could not be turned into "
                 "windows. Check the <i>Quality</i> tab for malformed rows — a "
                 "symbol with no intraday history is the usual cause."
@@ -10037,7 +10085,7 @@ def main() -> None:
             "matches, forecasts or backtest are available. The Quality tab below "
             "still reports what was loaded.".format(detail)
         )
-        hint(
+        hint_html(
             "<b>What to do:</b> matching needs at least <i>window length + 100</i> "
             "bars after cleaning, and this symbol only has {:,} — usually because it "
             "is thinly traded and Yahoo returned a short stretch. Try a liquid name "
@@ -10068,7 +10116,7 @@ def main() -> None:
                 "The reference projection is disabled: **{}** returned too few "
                 "bars to form a window.".format(symbol)
             )
-            hint(
+            hint_html(
                 "Matching needs at least <i>window length + 100</i> bars after "
                 "cleaning. A liquid symbol such as AAPL usually returns more of "
                 "the available intraday history. Change the ticker in the sidebar."
@@ -10078,7 +10126,7 @@ def main() -> None:
                 "Forecasting is disabled: **{}** returned too few bars to form a "
                 "window.".format(symbol)
             )
-            hint(
+            hint_html(
                 "Matching needs at least <i>window length + 100</i> bars after "
                 "cleaning. A liquid symbol such as AAPL usually returns more of "
                 "the available intraday history. Change the ticker in the sidebar."

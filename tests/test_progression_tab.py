@@ -373,6 +373,7 @@ def _section_namespace(fake_st):
             "guide",
             "fill_tokens",
             "hint",
+            "hint_html",
             "chart_config",
         },
         namespace={
@@ -380,6 +381,7 @@ def _section_namespace(fake_st):
             "st": fake_st,
             "go": go,
             "px": px,
+            "html": __import__("html"),
             "MAX_PROGRESSION_LENGTH": MAX_PROGRESSION_LENGTH,
             "ProgressionSweep": ProgressionSweep,
             "default_lengths": default_lengths,

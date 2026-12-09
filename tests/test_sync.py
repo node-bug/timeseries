@@ -343,6 +343,28 @@ class TestArchiveIntegrity:
         df = PanelStore(root).load()
         assert set(df["ticker"]) == {"AAA"}
 
+    def test_a_skipped_partition_is_logged_not_silent(self, tmp_path, caplog):
+        # The skip itself is correct (one bad file must not stop the other 500),
+        # but it used to be invisible: corruption presented as absence.  The
+        # store now logs the path with its traceback, so a recurring skip is
+        # diagnosable from the server log alone.
+        import logging
+
+        from timeseries.store import PanelStore
+
+        root = str(tmp_path / "panel")
+        _write_cohort(root, {"AAA": ["2026-10-01"], "BBB": ["2026-10-01"]})
+        victim = os.path.join(root, "ticker=BBB", "date=2026-10-01", "bars.parquet")
+        with open(victim, "r+b") as fh:
+            fh.truncate(64)
+        with caplog.at_level(logging.WARNING, logger="timeseries.store"):
+            df = PanelStore(root).load()
+        assert set(df["ticker"]) == {"AAA"}
+        assert any("unreadable partition skipped" in r.message
+                   and "BBB" in r.message for r in caplog.records), (
+            "the skipped partition was not logged: %r" % [r.message for r in caplog.records]
+        )
+
 
 class TestSessionMap:
     def test_the_map_is_per_ticker_not_a_union(self, tmp_path):

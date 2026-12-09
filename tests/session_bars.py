@@ -62,7 +62,7 @@ def _session_starts(n_sessions: int, first_day: str = "2026-01-05") -> np.ndarra
     starts = []
     while len(starts) < n_sessions:
         # 5 == Saturday, 6 == Sunday.
-        if day.dayofweek < 5:
+        if day.day_of_week < 5:
             starts.append(day.normalize() + pd.Timedelta(SESSION_OPEN_ET))
         day += pd.Timedelta(days=1)
     return np.array([pd.Timestamp(s).tz_convert("UTC") for s in starts], dtype="object")

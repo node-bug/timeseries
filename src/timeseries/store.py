@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -82,6 +83,12 @@ import numpy as np
 import pandas as pd
 
 from .timeframes import DEFAULT_TIMEFRAME, resolve_timeframe
+
+# The ``except Exception`` guards below deliberately degrade (skip, empty,
+# "no fingerprint") rather than raise, so one corrupt partition cannot take
+# down a whole-archive read.  Each one logs: without that, corruption presents
+# as absence -- a session that looks never-downloaded rather than unreadable.
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "CONSTITUENTS_NAME",
@@ -258,7 +265,7 @@ def expected_bar_count(day: date, *, close_time: Optional[time] = None,
     current answer without having to say so.
     """
     tf = resolve_timeframe(timeframe)
-    if pd.Timestamp(day).dayofweek >= 5:
+    if pd.Timestamp(day).day_of_week >= 5:
         return 0  # weekend: no session, so 0 expected is correct, not a hole
     if tf.bars_per_session == 1:
         # One bar *is* one trading day; there is nothing to derive from a close time.
@@ -646,6 +653,7 @@ def read_constituents(path: str) -> pd.DataFrame:
     try:
         out = pd.read_csv(path, dtype=str, keep_default_na=False)
     except Exception:  # noqa: BLE001 - a bad sidecar costs labels, never a crash
+        logger.warning("constituents registry unreadable: %s", path, exc_info=True)
         return empty
     for col in _CONSTITUENT_COLUMNS:
         if col not in out.columns:
@@ -670,7 +678,8 @@ def read_sectors(path: str) -> dict[str, str]:
     """
     try:
         df = read_constituents(path)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - sectors are cosmetic beside readable bars
+        logger.debug("sector registry unreadable: %s", path, exc_info=True)
         return {}
     if df.empty:
         return {}
@@ -895,6 +904,7 @@ def scan_partitions(root: str, *, tickers: Optional[Sequence[str]] = None,
         try:
             df = pd.read_parquet(path)
         except Exception:  # noqa: BLE001 - an unreadable partition is skipped, not fatal
+            logger.warning("unreadable partition skipped: %s", path, exc_info=True)
             if on_unreadable is not None:
                 on_unreadable(sym, day, path)
             continue
@@ -961,7 +971,9 @@ def verify_manifest(root: str) -> dict:
             continue
         try:
             df = pd.read_parquet(path)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - reported below via the missing entry
+            logger.warning("unreadable partition in manifest check: %s", path,
+                           exc_info=True)
             continue
         if "session" not in df.columns:
             # A whole-ticker file with no session column cannot be indexed, and
@@ -980,7 +992,13 @@ def verify_manifest(root: str) -> dict:
 
     man = pd.read_csv(mpath, dtype={"ticker": str})
     man["ticker"] = man["ticker"].str.upper()
-    recorded = set(zip(man["ticker"], man["session"].astype(str)))
+    # Coerce both sides to plain strings before the set algebra: a manifest row
+    # with a missing ticker/session (a garbled or truncated index) otherwise
+    # puts a float NaN into ``recorded``, and ``sorted(recorded - actual)``
+    # then raises TypeError comparing float with str -- the consistency check
+    # crashing on exactly the inconsistency it exists to report.
+    recorded = set(zip(man["ticker"].fillna("").astype(str),
+                       man["session"].fillna("").astype(str)))
     return {
         "n_partitions": len(actual),
         "n_manifest": len(recorded),
@@ -1231,12 +1249,14 @@ class PanelStore:
         try:
             return fingerprint(pd.read_parquet(path))
         except Exception:  # noqa: BLE001 - an unreadable file is "no fingerprint"
+            logger.warning("fingerprint unreadable: %s", path, exc_info=True)
             return None
 
     def _stored_rows(self, path: str) -> int:
         try:
             return int(len(pd.read_parquet(path)))
         except Exception:  # noqa: BLE001 - an unreadable partition is handled by its caller
+            logger.warning("stored row count unreadable: %s", path, exc_info=True)
             return 0
 
     @staticmethod
@@ -1302,7 +1322,9 @@ class PanelStore:
         """
         try:
             stored = pd.read_parquet(path)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001 - growth was already confirmed by the caller
+            logger.warning("stored partition unreadable on merge: %s", path,
+                           exc_info=True)
             return incoming
         if stored.empty:
             return incoming
@@ -1379,7 +1401,8 @@ class PanelStore:
                 continue
             try:
                 df = pd.read_parquet(path, columns=["session"])
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - the session is simply not listed
+                logger.warning("session index unreadable: %s", path, exc_info=True)
                 continue
             out.update(str(v) for v in df["session"].dropna().unique())
         return sorted(out)
@@ -1418,6 +1441,7 @@ class PanelStore:
             try:
                 df = pd.read_parquet(path, columns=["session"])
             except Exception:  # noqa: BLE001 - an unreadable file holds no known session
+                logger.warning("session index unreadable: %s", path, exc_info=True)
                 continue
             bucket.update(str(v) for v in df["session"].dropna().unique())
         return {sym: sorted(days) for sym, days in out.items() if days}
@@ -1449,6 +1473,8 @@ class PanelStore:
             try:
                 frame = pd.read_parquet(path)
             except Exception:  # noqa: BLE001 - an unreadable partition is reported
+                logger.warning("unreadable partition dropped from manifest: %s",
+                               path, exc_info=True)
                 dropped.append((sym, day or "*"))
                 continue
             if frame.empty:
@@ -1473,7 +1499,15 @@ class PanelStore:
                 "first_bar": ts.min(), "last_bar": ts.max(),
             })
 
-        self._manifest = None  # force a clean replace rather than a merge with the stale one
+        # Force a clean replace rather than a merge with the stale index.
+        # ``_flush_manifest`` concatenates whatever ``_manifest_or_none()``
+        # returns, so clearing ``_manifest`` alone is not enough: the lazy
+        # loader would simply re-read the stale file from disk and merge it
+        # back in, resurrecting phantom sessions the rebuild exists to drop.
+        # Marking the manifest as already-read (with no rows) is what makes
+        # the replace clean.
+        self._manifest = None
+        self._manifest_read = True
         if rows:
             self._write_manifest(rows)
         elif os.path.isfile(self.manifest_path):
@@ -1705,7 +1739,9 @@ class PanelStore:
             # revised" is.
             try:
                 stored = pd.read_parquet(path)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - treated as empty; the write proceeds
+                logger.warning("stored daily partition unreadable: %s", path,
+                               exc_info=True)
                 stored = pd.DataFrame()
             changed = self._daily_changed_sessions(stored, clean)
             unsettled = [d for d in changed

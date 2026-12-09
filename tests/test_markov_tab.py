@@ -463,7 +463,7 @@ class TestTheTabRenders:
             {"render_markov_tab", "build_markov_figure", "build_markov_matrix_figure",
              "build_markov_walk_forward_figure", "build_markov_strip_figure",
              "_markov_states", "markov_state_labels", "guide",
-             "hint", "chart_config", "state_key", "fill_tokens",
+             "hint", "hint_html", "chart_config", "state_key", "fill_tokens",
              "markov_train_bars", "_markov_return_label"},
             namespace={
                 "st": st,
@@ -494,6 +494,7 @@ class TestTheTabRenders:
                 "stamp_labels": lambda *a, **k: [],
                 "stamp_label": lambda *a, **k: "",
                 "px": __import__("plotly.express", fromlist=["x"]),
+                "html": __import__("html"),
             },
         )
         render = ns["render_markov_tab"]

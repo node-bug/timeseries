@@ -14,7 +14,9 @@ requires-python = ">=3.10"
 
 dependencies = [
     "numpy>=1.24.0",
-    "pandas>=1.5.0",
+    # 2.2.0 is the floor because ``Timestamp.day_of_week`` (and its Series/DatetimeIndex
+    # twins) landed there; the deprecated ``dayofweek`` spelling is removed in pandas 4.
+    "pandas>=2.2.0",
     "stumpy>=1.13.0",
 ]
 
@@ -24,10 +26,11 @@ dev = ["pytest>=7.0"]
 # tests, so they stay out of the core dependency set.
 app = [
     "yfinance>=0.2.36",
-    # 1.50.0 is the floor because the Price tab's pannable chart renders through
-    # `components.v1.html`, which routes an HTML document into the iframe's `srcdoc`.
-    # See the call site in app.py.
-    "streamlit>=1.50.0",
+    # 1.56.0 is the floor because the Price tab's pannable chart renders through
+    # `st.iframe`, which routes an HTML document into the iframe's `srcdoc`.
+    # `components.v1.html` is deprecated and slated for removal.  See the call
+    # site in app.py.
+    "streamlit>=1.56.0",
     "plotly>=5.18.0",
 ]
 
@@ -37,7 +40,17 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
-filterwarnings = ["ignore::RuntimeWarning"]
+# Deprecation warnings are errors: a renamed pandas/Streamlit API must fail the
+# suite loudly rather than accumulate as warnings nobody reads (the P4 sweep).
+# ``Pandas4Warning`` subclasses ``DeprecationWarning``, so the second line covers
+# it; ``FutureWarning`` covers the rest of pandas' and numpy's renames.
+# ``RuntimeWarning`` stays ignored -- the numeric kernels legitimately divide by
+# zero on degenerate windows and the callers check ``isfinite`` on the result.
+filterwarnings = [
+    "ignore::RuntimeWarning",
+    "error::FutureWarning",
+    "error::DeprecationWarning",
+]
 # Network tests are deselected by default so an offline or proxied machine cannot
 # fail the suite for a reason that has nothing to do with the code.  Run them with
 # ``pytest -m network``.  ``--strict-markers`` keeps the list honest: a typo in a

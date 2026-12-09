@@ -164,36 +164,44 @@ class TestPythonSideWiring:
         )
 
     def test_the_component_is_delivered_as_a_document_not_a_url(self):
-        """The component uses ``components.v1.html`` (srcdoc) to deliver the HTML
-        document as the iframe's document, NOT ``components.v1.iframe`` (src URL).
+        """The component is delivered through ``st.iframe`` as a document.
 
-        The two are siblings, not synonyms.  The URL-taking ``components.v1.iframe(src=...)``
-        writes a **URL** into the iframe's ``src`` attribute, so passing it the component's HTML
-        handed the browser a ~1 MB "URL" starting ``<!DOCTYPE html>``, which it resolved
-        as a relative path against the app root.  That path does not exist, so it fell
-        through to the SPA catch-all and the frame loaded **Streamlit's own HTML
-        shell** -- a 200, a ``text/html``, and a document with no ``renderChart`` in it.
-        The panel was an empty box of exactly the right size, with an empty log, which
-        is the Price tab's second chart going missing.
+        ``st.iframe`` inspects its argument: a string that is not a URL, a
+        ``/``-prefixed path or an existing file is treated as raw HTML and
+        routed into the frame's ``srcdoc``, so the document *is* the frame's
+        document.  Handing the document to a URL-taking embed instead writes a
+        **URL** into the iframe's ``src`` attribute, so the browser resolves a
+        ~1 MB "URL" starting ``<!DOCTYPE html>`` as a relative path against the
+        app root.  That path does not exist, so it fell through to the SPA
+        catch-all and the frame loaded **Streamlit's own HTML shell** -- a 200,
+        a ``text/html``, and a document with no ``renderChart`` in it.  The panel
+        was an empty box of exactly the right size, with an empty log, which is
+        the Price tab's second chart going missing.
 
-        Invisible from Python by construction: the proto marshalled without complaint
-        and every request succeeded.  Only the browser knows, so this is pinned here.
+        Invisible from Python by construction: the proto marshalled without
+        complaint and every request succeeded.  Only the browser knows, so this
+        is pinned here.
 
-        The code uses ``components.v1.html`` (aliased as ``_html``) because ``st.iframe``
-        is not available in this Streamlit version; ``components.v1.html`` takes an HTML
-        document string (srcdoc), while ``components.v1.iframe`` takes a URL.  The code
-        passes an HTML document so ``html`` is the correct choice.
+        ``components.v1.html`` used to be the document-taking form, but it is
+        deprecated and slated for removal in favour of ``st.iframe``; the
+        document-vs-URL distinction is now made by ``st.iframe``'s own
+        inspection rather than by which sibling function is called.
         """
         if not os.path.exists(APP):
             pytest.skip("app.py not present")
         called = app_called_names()
-        # The code calls _html (components.v1.html), not st.iframe
-        assert "_html" in called, (
-            "render_clamped_pan_chart must render through components.v1.html "
-            "(aliased as _html), which routes a non-URL string into the iframe's "
-            "srcdoc so the document is the frame's document"
+        assert "iframe" in called, (
+            "render_clamped_pan_chart must render through st.iframe, which routes "
+            "a non-URL string into the iframe's srcdoc so the document is the "
+            "frame's document"
         )
-        # Ensure st.html is not called (different from components.v1.html)
+        # The deprecated document embed must not come back under an alias.
+        assert "_html" not in called, (
+            "app.py still calls components.v1.html (aliased as _html) -- it is "
+            "deprecated and slated for removal; st.iframe is its replacement"
+        )
+        # st.html is a different command again: it sanitises and does not iframe,
+        # so the clamp's script would not run inside it at all.
         assert not called & {"html"}, (
             "app.py still calls st.html somewhere -- st.html sanitises by default and "
             "needs unsafe_allow_javascript for the clamp's script to run at all"
@@ -326,34 +334,90 @@ class TestTheDocumentRendersAChart:
     fallback path is silent.
 
     The same symptom had a second, later cause on the Python side: the document was
-    delivered through the URL-taking ``components.v1.iframe`` rather than a document-
-    taking form, so the frame's ``src`` attribute literally began ``<!DOCTYPE html>``
-    and the browser resolved that as a relative path into the SPA shell.  Both are
-    silent at the network layer and invisible from Python, which is why they are
-    asserted structurally rather than caught at runtime.
+    delivered through a URL-taking embed rather than a document-taking form, so the
+    frame's ``src`` attribute literally began ``<!DOCTYPE html>`` and the browser
+    resolved that as a relative path into the SPA shell.  Both are silent at the
+    network layer and invisible from Python, which is why they are asserted
+    structurally rather than caught at runtime.
     """
 
     def _doc(self) -> str:
-        """Document method skipped because st.iframe is not available in Streamlit 1.50.0.
+        """The document ``render_clamped_pan_chart`` actually sends, built the way it builds it.
 
-        All tests in TestTheDocumentRendersAChart that use _doc() are skipped.
-        Structural aspects are verified through other tests.
+        Exec'd out of ``app.py`` against a recording ``st`` stand-in, so the
+        assertions below read the real assembly -- template read, bundle inlined,
+        figure serialised, ``renderChart`` invoked -- rather than a copy of it
+        that could drift from the renderer and keep passing while the panel
+        breaks.  ``static_serving_enabled`` is stubbed on, because the guard it
+        represents is pinned separately
+        (:meth:`test_app_warns_when_static_serving_is_off`); here the document
+        itself is the subject.
         """
-        pytest.skip("st.iframe not available in Streamlit 1.50.0")
+        import plotly.graph_objects as go
+
+        from apphelpers import load_app_functions
+
+        fig = go.Figure(data=[go.Scatter(x=[0, 1, 2], y=[1.0, 2.0, 1.0])])
+        # ``dragmode="pan"`` is set by the real caller (``build_price_figure``);
+        # it is part of the figure contract the clamp relies on, so the fixture
+        # carries it rather than the assertion being weakened to fit the fixture.
+        fig.update_layout(dragmode="pan",
+                          xaxis={"minallowed": MIN_A, "maxallowed": MAX_A,
+                                 "range": [MIN_A, MIN_A + OPEN]})
+        sent: dict = {}
+
+        class _St:
+            def iframe(self, doc, **kwargs):
+                sent["doc"] = doc
+                sent["kwargs"] = kwargs
+
+            def warning(self, value, **kwargs):
+                sent.setdefault("warnings", []).append(value)
+
+            def plotly_chart(self, *args, **kwargs):
+                sent.setdefault("fallbacks", []).append(args)
+
+        ns = load_app_functions(
+            {"render_clamped_pan_chart", "chart_config"},
+            namespace={
+                "st": _St(),
+                "go": go,
+                "os": os,
+                "json": json,
+                "_HERE": ROOT,
+                "static_serving_enabled": lambda: True,
+            },
+        )
+        ns["render_clamped_pan_chart"](fig, height=320, key="doc-test")
+        assert "doc" in sent, (
+            "render_clamped_pan_chart never called st.iframe; warnings=%r "
+            "fallbacks=%r" % (sent.get("warnings"), sent.get("fallbacks"))
+        )
+        return sent["doc"]
 
     def test_document_has_no_nested_iframe(self):
-        """One frame only. A nested one silently loses its script.
-
-        Skipped because st.iframe is not available in Streamlit 1.50.0.
-        The structural aspects are verified through other tests.
-        """
-        pytest.skip("st.iframe not available in Streamlit 1.50.0")
+        """One frame only. A nested one silently loses its script."""
+        doc = self._doc()
+        assert "<iframe" not in doc.lower(), (
+            "the delivered document nests an iframe; a relative src inside it "
+            "resolves against the app root, Streamlit's SPA answers with its own "
+            "shell, and the panel renders as an empty box"
+        )
 
     def test_plotly_is_loaded_from_the_served_static_path(self):
-        # Since st.iframe is not available in Streamlit 1.50.0,
-        # verify the structural aspects through the code and template directly
-        # This test is skipped until st.iframe is available
-        pytest.skip("st.iframe not available in Streamlit 1.50.0")
+        """The bundle travels inside the document, not over HTTP.
+
+        Streamlit serves ``.js`` from ``static/`` as ``text/plain`` with
+        ``nosniff``, so a linked bundle is refused and ``Plotly`` is never
+        defined.  The delivered document must therefore carry the bundle inline
+        and must not link it.
+        """
+        doc = self._doc()
+        assert '<script src="plotly.min.js"' not in doc, (
+            "the delivered document still links the bundle; Streamlit serves .js "
+            "as text/plain with nosniff, so the browser refuses to execute it"
+        )
+        assert "Plotly" in doc, "the plotly.js bundle is not inlined in the document"
 
     def test_static_serving_is_enabled_in_the_shipped_config(self):
         """The flag is no longer load-bearing for plotly.js, but it is still pinned.

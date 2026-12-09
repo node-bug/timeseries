@@ -29,6 +29,7 @@ from __future__ import annotations
 import ast
 import contextlib
 import functools
+import logging
 import os
 import re
 import typing
@@ -223,6 +224,11 @@ def load_app_functions(names, namespace=None) -> dict:
     ns: dict = {
         "np": _numpy(),
         "pd": _pandas(),
+        # ``app.py``'s tab-level ``except`` guards log through the module logger.
+        # Seeded here so an extracted body that hits one resolves it exactly as
+        # the running app does; a missing entry would raise ``NameError`` inside
+        # the handler and mask the very failure the guard exists to absorb.
+        "logger": logging.getLogger("app"),
         "Any": typing.Any,
         "Dict": typing.Dict,
         "List": typing.List,

@@ -1,13 +1,16 @@
 # Core -- stumpy is required (PLAN.md §C Stage 1 matrix profile) and needs Python 3.10+.
 numpy>=1.24.0
-pandas>=1.5.0
+# 2.2.0 is the floor because `Timestamp.day_of_week` landed there; the deprecated
+# `dayofweek` spelling is removed in pandas 4.
+pandas>=2.2.0
 stumpy>=1.13.0
 
 # Data acquisition and the Streamlit dashboard (not needed for the library or tests).
 yfinance>=0.2.36
-# 1.50.0 is the floor because the Price tab's pannable chart renders through
-# `components.v1.html`, which routes an HTML document into the iframe's `srcdoc`.
-# See the call site in app.py.
-streamlit>=1.50.0
+# 1.56.0 is the floor because the Price tab's pannable chart renders through
+# `st.iframe`, which routes an HTML document into the iframe's `srcdoc`.
+# `components.v1.html` is deprecated and slated for removal.  See the call
+# site in app.py.
+streamlit>=1.56.0
 plotly>=5.18.0
 pytest>=7.0

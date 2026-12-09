@@ -410,7 +410,7 @@ class TestDailyPlaceboNull:
         """
         frame = synthetic_ohlcv(120, timeframe="1d")
         et = pd.to_datetime(frame["timestamp"]).dt.tz_convert("America/New_York")
-        assert int((et.dt.dayofweek >= 5).sum()) == 0
+        assert int((et.dt.day_of_week >= 5).sum()) == 0
         assert et.dt.floor("D").nunique() == len(frame)
 
     def test_the_intraday_null_is_still_a_continuous_minute_walk(self):
@@ -1297,7 +1297,7 @@ class TestDailyFixture:
         et = pd.to_datetime(frame["timestamp"]).dt.tz_convert("America/New_York")
         assert len(frame) == 60
         assert et.dt.floor("D").nunique() == 60
-        assert int((et.dt.dayofweek >= 5).sum()) == 0
+        assert int((et.dt.day_of_week >= 5).sum()) == 0
 
     def test_it_is_deterministic_and_seed_sensitive(self):
         assert daily_bars(60, seed=1)["close"].equals(daily_bars(60, seed=1)["close"])

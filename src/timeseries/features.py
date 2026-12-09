@@ -242,7 +242,7 @@ def quality_report(df: pd.DataFrame, *, timeframe: object = DEFAULT_TIMEFRAME) -
     # Weekdays present in the frame, for the missing-day count.  Excludes weekends,
     # which are never sessions and would otherwise dominate the figure.
     weekdays = pd.DatetimeIndex(session_key.dropna().unique())
-    weekdays = weekdays[weekdays.dayofweek < 5]
+    weekdays = weekdays[weekdays.day_of_week < 5]
     missing_days = 0
     if len(weekdays) > 1:
         span = pd.date_range(weekdays.min(), weekdays.max(), freq="B")

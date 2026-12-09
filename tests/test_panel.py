@@ -277,11 +277,19 @@ class TestPanelStoreAccumulation:
         st.write("AAPL", full_session(day).iloc[:300])
         after = pd.read_parquet(tmp_path / "ticker=AAPL" / f"date={day}" / "bars.parquet")
         # Every originally stored bar survives, with its original values.
+        # Renamed rather than joined with suffixes: ``DataFrame.join``'s
+        # ``lsuffix``/``rsuffix`` are deprecated in pandas 3.1 and their
+        # replacement (``suffixes=``) does not exist before it, so a rename
+        # keeps this test valid across the whole supported range.
         merged = before.set_index("timestamp").join(
-            after.set_index("timestamp"), lsuffix="_old", rsuffix="_new", how="left"
+            after.set_index("timestamp").rename(
+                columns={c: "{}_new".format(c) for c in after.columns
+                         if c != "timestamp"}
+            ),
+            how="left",
         )
         np.testing.assert_allclose(
-            merged.loc[before["timestamp"], "close_old"].to_numpy(),
+            merged.loc[before["timestamp"], "close"].to_numpy(),
             merged.loc[before["timestamp"], "close_new"].to_numpy(), rtol=0, atol=0,
         )
 

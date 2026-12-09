@@ -266,3 +266,52 @@ def test_panel_search_is_reached_through_a_module_that_exists():
     assert "from timeseries import panel as PNL" in app_source(), (
         "app.py must alias timeseries.panel as PNL for the cross-sectional search"
     )
+
+
+class TestHintEscaping:
+    """``hint()`` renders through ``unsafe_allow_html``; its text must be escaped.
+
+    The styling needs raw HTML, so the interpolation is the injection surface:
+    a fetch error or a symbol reaching ``hint()`` unescaped would land in the
+    page as markup.  ``hint()`` therefore escapes, and copy that deliberately
+    carries tags goes through ``hint_html()`` -- whose name is the warning.
+    These run the app's own bodies rather than restating them.
+    """
+
+    def _ns(self):
+        import html as _html
+
+        from apphelpers import load_app_functions
+
+        class _Rec:
+            def __init__(self):
+                self.calls = []
+
+            def markdown(self, value, **kwargs):
+                self.calls.append((value, kwargs))
+
+        rec = _Rec()
+        ns = load_app_functions(
+            {"hint", "hint_html"},
+            namespace={"st": rec, "html": _html},
+        )
+        return ns, rec
+
+    def test_hint_escapes_markup_in_its_text(self):
+        ns, rec = self._ns()
+        ns["hint"]("No data for <script>alert(1)</script> & <b>x</b>")
+        value, kwargs = rec.calls[-1]
+        assert "<script>" not in value, "hint() passed markup through unescaped"
+        assert "&lt;script&gt;" in value and "&amp;" in value
+        assert kwargs.get("unsafe_allow_html") is True
+
+    def test_hint_keeps_markdown_working(self):
+        """Escaping ``<>&`` must not break the ``**bold**`` copy hints carry."""
+        ns, rec = self._ns()
+        ns["hint"]("**Evidence:** 30 matches")
+        assert "**Evidence:**" in rec.calls[-1][0]
+
+    def test_hint_html_passes_trusted_markup_through(self):
+        ns, rec = self._ns()
+        ns["hint_html"]("Raise <b>k matches</b> now")
+        assert "<b>k matches</b>" in rec.calls[-1][0]
