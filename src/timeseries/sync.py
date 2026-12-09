@@ -37,6 +37,7 @@ takes the conservative view: it reports what it can *prove*, and never guesses.
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -48,6 +49,12 @@ from typing import Iterator, Optional, Sequence
 
 from .store import EASTERN, PanelStore
 from .timeframes import DEFAULT_TIMEFRAME, resolve_timeframe
+
+# The ``except Exception`` guards below deliberately degrade (empty status,
+# safe window, bars kept) rather than raise, so one bad archive cannot take
+# down the sidebar or a sync.  Each one logs: without that, a corrupt archive
+# presents as an empty one and a failed manifest rebuild presents as success.
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "SyncResult",
@@ -311,6 +318,7 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
         per_ticker = store.session_map()
         out["tickers"] = len(store.tickers())
     except Exception:  # noqa: BLE001 - a bad archive must still render the sidebar
+        logger.warning("archive status unreadable: %s", root, exc_info=True)
         return out
 
     if not per_ticker:
@@ -341,6 +349,7 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
         out["oldest"] = datetime.strptime(out["sessions"][0], "%Y-%m-%d").replace(tzinfo=EASTERN)
         frontier_dt = datetime.strptime(frontier_day, "%Y-%m-%d").replace(tzinfo=EASTERN)
     except ValueError:
+        logger.warning("archive status dates unparseable: %s", root, exc_info=True)
         return out
     out["frontier"] = frontier_dt
 
@@ -393,6 +402,7 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
             frame = pd.read_csv(manifest, usecols=["bars"], engine="pyarrow")
             out["bars"] = int(frame["bars"].sum())
     except Exception:  # noqa: BLE001 - a cosmetic metric must never break the page
+        logger.debug("archive bar total unavailable: %s", root, exc_info=True)
         out["bars"] = 0
     return out
 
@@ -420,6 +430,7 @@ def _count_unreadable_partitions(root: str) -> tuple:
 
             pq.ParquetFile(path).read()
         except Exception:  # noqa: BLE001 - any failure means "not readable"
+            logger.warning("unreadable partition: %s", path, exc_info=True)
             n += 1
             tickers.add(sym)
     return n, sorted(tickers)
@@ -466,6 +477,7 @@ def archive_integrity(root: str) -> dict:
 
             pq.ParquetFile(path).read()
         except Exception:  # noqa: BLE001 - any failure means "not readable"
+            logger.warning("unreadable partition: %s", path, exc_info=True)
             bad.append(path)
             tickers.add(sym)
     return {
@@ -509,6 +521,7 @@ def _daily_archive_is_empty(root: str) -> bool:
     try:
         return not PanelStore(root).tickers()
     except Exception:  # noqa: BLE001 - an unreadable root must pick the safe window
+        logger.debug("daily archive emptiness check failed: %s", root, exc_info=True)
         return True
 
 
@@ -649,7 +662,7 @@ def run_sync(
                 try:
                     on_progress(result.batches_done, result.batches_total, line)
                 except Exception:  # noqa: BLE001 - a bad callback must not kill the sync
-                    pass
+                    logger.warning("sync progress callback failed", exc_info=True)
 
     pump = threading.Thread(target=_pump, daemon=True)
     pump.start()
@@ -663,7 +676,8 @@ def run_sync(
         try:
             proc.wait(timeout=10)
         except Exception:  # noqa: BLE001
-            pass
+            logger.warning("timed-out downloader did not exit after kill",
+                           exc_info=True)
     finally:
         pump.join(timeout=10)
 
@@ -690,5 +704,6 @@ def run_sync(
                 store = PanelStore(root)
                 store.rebuild_manifest()
         except Exception:  # noqa: BLE001 - the bars are safe even if the index is not
-            pass
+            logger.warning("manifest rebuild failed after sync: %s", root,
+                           exc_info=True)
     return result

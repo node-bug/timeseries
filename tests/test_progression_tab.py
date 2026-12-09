@@ -205,6 +205,35 @@ class TestProgressionShortfalls:
         sweep = progression_paths(pipe, lengths=[60], horizon=30, k=7)
         assert sweep.paths[0].n_requested == 7
 
+    def test_a_match_failure_is_logged_not_silent(self, pipe, caplog):
+        # A length whose match raises is reported as "no match" so one bad
+        # length cannot lose the sweep -- but a code bug in one length must
+        # not present exactly like a data shortfall.  The failure is logged
+        # with its traceback; the sweep still answers the other lengths.
+        import logging
+
+        class _BoomPipe:
+            n_bars = pipe.n_bars
+            close = pipe.close
+
+            def query_span(self, start, end):
+                raise RuntimeError("boom")
+
+            def match(self, *args, **kwargs):
+                raise AssertionError("unreachable")
+
+        with caplog.at_level(logging.WARNING, logger="timeseries.progression"):
+            sweep = progression_paths(
+                _BoomPipe(), lengths=[60], horizon=30, k=5,
+            )
+        assert sweep.paths[0].ok is False
+        assert sweep.paths[0].reason == "no match"
+        assert any("progression match failed for length 60" in r.message
+                   for r in caplog.records), (
+            "the match failure was not logged: %r"
+            % [r.message for r in caplog.records]
+        )
+
 
 class TestProgressionSweep:
     """The container's own summaries."""

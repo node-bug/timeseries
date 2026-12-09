@@ -312,6 +312,26 @@ class TestArchiveIntegrity:
         assert rep["n_unreadable"] == 0
         assert rep["ok"] is True
 
+    def test_an_unreadable_partition_is_logged_not_silent(self, tmp_path, caplog):
+        # archive_integrity already *reports* the bad partition in its result;
+        # the log line is what makes a recurring corruption diagnosable from
+        # the server log alone, without anyone running the check by hand.
+        import logging
+
+        root = str(tmp_path / "panel")
+        _write_cohort(root, {"AAA": ["2026-10-01"], "BBB": ["2026-10-01"]})
+        victim = os.path.join(root, "ticker=BBB", "date=2026-10-01", "bars.parquet")
+        with open(victim, "r+b") as fh:
+            fh.truncate(64)
+        with caplog.at_level(logging.WARNING, logger="timeseries.sync"):
+            rep = sync.archive_integrity(root)
+        assert rep["n_unreadable"] == 1
+        assert any("unreadable partition" in r.message and "BBB" in r.message
+                   for r in caplog.records), (
+            "the unreadable partition was not logged: %r"
+            % [r.message for r in caplog.records]
+        )
+
     def test_the_reader_reports_the_corrupt_partition_instead_of_dropping_it_silently(self, tmp_path):
         # The reader still *skips* an unreadable partition -- one bad file must
         # not stop the other 500 from being served.  But the skip is now
@@ -639,6 +659,25 @@ class TestRunSync:
         res = sync.run_sync("unused-root", on_progress=bad, python_exe=sys.executable)
         assert res.ok is True
         assert res.bars_written == 92371
+
+    def test_a_failing_callback_is_logged_not_silent(self, fake_downloader, caplog):
+        # The skip itself is correct (a bad UI callback must not kill a sync),
+        # but it used to be invisible: a callback raising on every line would
+        # present as a frozen progress bar with no diagnostic anywhere.
+        import logging
+
+        def bad(d, t, l):
+            raise RuntimeError("boom")
+
+        with caplog.at_level(logging.WARNING, logger="timeseries.sync"):
+            res = sync.run_sync("unused-root", on_progress=bad,
+                                python_exe=sys.executable)
+        assert res.ok is True
+        assert any("sync progress callback failed" in r.message
+                   for r in caplog.records), (
+            "the callback failure was not logged: %r"
+            % [r.message for r in caplog.records]
+        )
 
     def test_output_is_truncated_to_the_tail(self, fake_downloader, tmp_path, monkeypatch):
         # A 503-ticker run logs thousands of lines; none of it belongs in a browser.

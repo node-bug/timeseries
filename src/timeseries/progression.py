@@ -34,6 +34,7 @@ from this module:
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence
 
@@ -41,6 +42,11 @@ import numpy as np
 
 from .forecast import ForecastPath, forecast_paths
 from .matching import DEFAULT_AMPLITUDE_WEIGHT
+
+# A length whose match raises is reported as ``"no match"`` so one bad length
+# cannot lose the sweep -- but it is logged, because a code bug in one length
+# otherwise presents exactly like a data shortfall.
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "ProgressionPath",
@@ -388,6 +394,8 @@ def progression_paths(
                                 amplitude_weight=float(amplitude_weight),
                                 max_horizon=horizon)
         except Exception:  # noqa: BLE001 - one bad length must not lose the sweep
+            logger.warning("progression match failed for length %d", length,
+                           exc_info=True)
             out.append(ProgressionPath(length=length, reason="no match"))
             continue
 
