@@ -17,6 +17,15 @@ dependencies = [
     # 2.2.0 is the floor because ``Timestamp.day_of_week`` (and its Series/DatetimeIndex
     # twins) landed there; the deprecated ``dayofweek`` spelling is removed in pandas 4.
     "pandas>=2.2.0",
+    # pyarrow is a direct dependency, not a transitive one: ``store.py`` reads and
+    # writes every archive partition through ``read_parquet``/``to_parquet``,
+    # ``sync.py`` imports ``pyarrow.parquet`` to probe partitions, and
+    # ``scripts/repair_parquet.py`` imports it at top level.  It previously arrived
+    # only because Streamlit requires it, so a core-only install
+    # (``pip install -e ".[dev]"``) failed on the first Parquet read.
+    # 14.0.0 is the floor because pandas' pyarrow engine and the Parquet
+    # footer/metadata APIs used here are stable there.
+    "pyarrow>=14.0.0",
     "stumpy>=1.13.0",
 ]
 
