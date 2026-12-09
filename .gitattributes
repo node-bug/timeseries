@@ -180,3 +180,15 @@
 *.wav binary
 *.flac binary
 *.ogg binary
+# --------------------------------------------------------------------------- #
+# The plotly.js bundle path -- binary, and LAST so it wins over the generic
+# ``*.js text`` rules above (Git applies the last matching rule per attribute).
+# --------------------------------------------------------------------------- #
+# The bundle is no longer tracked: ``app.py`` sources it from the installed
+# ``plotly`` package (``plotly.offline.get_plotlyjs``), which ships the bundle
+# matching the Python version, so there is no version skew and no 4.6 MB blob
+# in history.  This rule stays as a backstop: if a copy is ever dropped at this
+# path again, the catch-all ``* text eol=lf`` and the ``*.js text`` rules would
+# CRLF-collapse it on commit -- the same silent corruption that destroyed the
+# Parquet archives.  ``binary`` (``-diff -merge -text``) prevents that.
+static/plotly.min.js binary

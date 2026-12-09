@@ -74,6 +74,17 @@ manifest.csv.lock
 *.tmp.*
 
 # --------------------------------------------------------------------------- #
+# Vendored plotly.js bundle — sourced from the installed `plotly` package.
+#
+# app.py inlines `plotly.offline.get_plotlyjs()` into the clamped-pan panel, so
+# the bundle always matches the installed Python plotly version. A copy under
+# static/ would be a second, version-skewed source of truth (and 4.6 MB in git
+# history). .gitattributes marks the path binary as a backstop; this rule keeps
+# it out of the index in the first place.
+# --------------------------------------------------------------------------- #
+static/plotly.min.js
+
+# --------------------------------------------------------------------------- #
 # Vendored native library — the one *.dylib that MUST be tracked.
 #
 # src/timeseries/_threading.py preloads this file (conda-forge llvm-openmp)

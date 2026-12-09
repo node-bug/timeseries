@@ -9,7 +9,8 @@ that re-applies the bounds on every ``plotly_relayout``.
 The clamping arithmetic lives in JavaScript, so these tests do two things:
 
 * check the Python side -- that the pannable panel really is routed to the component,
-  the component really carries the bounds, and the vendored plotly.js is present; and
+  the component really carries the bounds, and the plotly.js bundle the installed
+  ``plotly`` package ships is present; and
 * extract the JS and execute it under ``node``, so the clamp itself is tested as code
   rather than by reading it.  A mirror of the logic in Python would test nothing.
 
@@ -32,7 +33,6 @@ from apphelpers import app_block, app_called_names, app_source
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app.py")
 ROOT = os.path.dirname(APP)
 HTML = os.path.join(ROOT, "static", "clamped_pan_chart.html")
-PLOTLY_JS = os.path.join(ROOT, "static", "plotly.min.js")
 
 NODE = shutil.which("node")
 
@@ -72,20 +72,29 @@ class TestTheComponentExists:
             pytest.skip("clamped_pan_chart.html not present")
         assert os.path.exists(HTML)
 
-    def test_plotly_js_is_vendored(self):
-        """The component loads plotly.js from ``static/``; a CDN would break offline."""
-        assert os.path.exists(PLOTLY_JS), (
-            "static/plotly.min.js is missing -- the component cannot load plotly offline"
-        )
-        assert os.path.getsize(PLOTLY_JS) > 1_000_000, (
-            "that is not a full plotly.js bundle"
+    def test_plotly_js_comes_from_the_installed_package(self):
+        """The bundle is sourced from the installed ``plotly`` package, not vendored.
+
+        ``plotly.offline.get_plotlyjs()`` returns the bundle matching the
+        installed Python version, so the figure JSON and the renderer cannot
+        skew.  A vendored copy under ``static/`` would be a second source of
+        truth (and 4.6 MB in git history, CRLF-collapsible by the text filter).
+        """
+        from plotly.offline import get_plotlyjs
+
+        bundle = get_plotlyjs()
+        assert len(bundle) > 1_000_000, "that is not a full plotly.js bundle"
+        assert "Plotly" in bundle
+        assert not os.path.exists(os.path.join(ROOT, "static", "plotly.min.js")), (
+            "static/plotly.min.js is vendored again; the bundle must come from "
+            "the installed plotly package so it cannot skew from the Python version"
         )
 
     def test_component_does_not_load_from_a_cdn(self):
         src = open(HTML, encoding="utf-8").read()
         for remote in ("https://", "http://", "//cdn"):
             assert remote not in src, (
-                f"the component references {remote}; it must use the vendored bundle"
+                f"the component references {remote}; it must use the inlined bundle"
             )
 
 
@@ -106,8 +115,9 @@ class TestTheBundleIsInlined:
     def test_the_renderer_inlines_the_bundle(self):
         body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
                          "render_clamped_pan_chart body")
-        assert "plotly.min.js" in body, (
-            "the renderer no longer reads the vendored bundle, so nothing is inlined"
+        assert "get_plotlyjs" in body, (
+            "the renderer no longer loads the bundle from the installed plotly "
+            "package, so nothing is inlined"
         )
         assert "inline_tag" in body, (
             "the bundle is not turned into an inline <script> tag"

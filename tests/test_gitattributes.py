@@ -129,6 +129,32 @@ class TestOtherBinaryPayloadsAreExcluded:
         assert _attr(path, "text") == "unset"
 
 
+class TestPlotlyBundlePathIsBinary:
+    """A vendored plotly.js bundle must never be CRLF-collapsed either.
+
+    The bundle is no longer tracked -- ``app.py`` sources it from the installed
+    ``plotly`` package -- but the path rule stays as a backstop.  A minified
+    bundle containing a CRLF pair would corrupt silently under the catch-all
+    ``* text eol=lf`` and the generic ``*.js text`` rules, exactly as the
+    Parquet archives did.  The rule must come last in the file to win over
+    those generic rules (Git applies the last matching rule per attribute).
+    """
+
+    @requires_git
+    def test_text_is_unset_for_the_bundle_path(self):
+        assert _attr("static/plotly.min.js", "text") == "unset"
+
+    @requires_git
+    def test_binary_is_set_for_the_bundle_path(self):
+        assert _attr("static/plotly.min.js", "binary") == "set"
+
+    def test_the_file_declares_the_bundle_binary(self):
+        with open(_GITATTRIBUTES, encoding="utf-8") as fh:
+            text = fh.read()
+        rules = [ln.strip() for ln in text.splitlines()]
+        assert "static/plotly.min.js binary" in rules
+
+
 class TestCsvStaysText:
     """CSV is text, and must stay text.
 
