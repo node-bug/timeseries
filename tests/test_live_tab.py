@@ -291,7 +291,7 @@ class TestTheClosestMatchIsFrozenToo:
     def _projection(self, pipe, path, frozen, anchor, start):
         """The figure's orange trace, as the Live tab draws it."""
         fig = build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start,
             hist_stop=pipe.n_bars, frozen_match=frozen,
         )
@@ -485,7 +485,7 @@ class TestTheLiveChartShowsTheWholeTape:
         )
         assert path is not None, "the fixture must yield a path"
         return build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=pipe.n_bars,
         )
 
@@ -597,7 +597,7 @@ class TestTheAxisHasNoDuplicateTimestamp:
         )
         assert path is not None
         fig = build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=anchor + 1,
         )
 
@@ -627,7 +627,7 @@ class TestTheAxisHasNoDuplicateTimestamp:
         )
         assert path is not None
         fig = build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=anchor + 1,
         )
 
@@ -657,7 +657,7 @@ class TestTheAxisHasNoDuplicateTimestamp:
         )
         assert path is not None
         fig = build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=anchor + 1,
         )
 
@@ -688,7 +688,7 @@ class TestTheAxisHasNoDuplicateTimestamp:
         )
         assert path is not None
         fig = build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=anchor + 1,
         )
 
@@ -770,7 +770,7 @@ class TestTheSeparatorIsPinned:
         )
         assert path is not None, "the fixture must yield a path"
         return build_forecast_path_figure(
-            pipe, path, history_bars=10, title="Live", show_median=False,
+            pipe, path, history_bars=10, title="Live", show_median=False, units="price", separator="anchor",
             projection_anchor=anchor, hist_start=start, hist_stop=pipe.n_bars,
         )
 

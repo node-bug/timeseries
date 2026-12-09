@@ -1,8 +1,17 @@
-"""Tests for the **Progression** tab.
+"""Tests for the **Progression** section.
 
-The tab asks one question at many lookbacks: for every length ``L`` from 10 bars to
+The section asks one question at many lookbacks: for every length ``L`` from 10 bars to
 500, find the historical windows most similar to the archive's *last* ``L`` bars, and
 project what happened next.  All of those projections are drawn on one chart at once.
+
+Progression is **not a tab**.  It has no entry in ``TAB_ORDER`` and never did:
+it shipped as content under the Live chart, inside the Live poll fragment.
+The wiring tests below therefore pin the section's *behaviour* -- what
+:func:`render_progression_section` draws for a ready, not-ready and
+unanswerable pipeline -- rather than a tab's position, which does not exist
+to pin.  The one ordering invariant that does exist, Forecast immediately
+after Projection, is pinned in ``test_forecast_path.py`` where the brush
+lives.
 
 Three things are worth pinning here, and they are pinned at three different levels:
 
@@ -11,23 +20,21 @@ Three things are worth pinning here, and they are pinned at three different leve
   hidden;
 * the **figure** -- fifty traces are drawn, in percent from the anchor, with the
   consensus on top;
-* the **wiring** -- the tab exists, is rendered by name, and sits where it must sit
-  so that adding it cannot invalidate the brush's stored selection.
-
-The wiring tests are the load-bearing ones for a *new* tab.  Adding a chart changes
-how many charts precede the Forecast tab's brush, and a plotly chart's element id
-hashes the page's chart list -- so a tab inserted in the wrong place would silently
-drop every brush selection a reader had made.  That is a failure with no exception
-and no message, which is exactly why it is pinned rather than trusted.
+* the **section** -- the Live fragment delegates to
+  :func:`render_progression_section`, which draws the sweep, its table and
+  its guide, and draws no widget of its own.
 """
 
 from __future__ import annotations
 
 import re
+from contextlib import contextmanager
 
 import numpy as np
 import pytest
+import streamlit as st
 
+from timeseries import matching as M
 from timeseries.pipeline import pipeline_from_frame
 from timeseries.progression import (
     MAX_PROGRESSION_LENGTH,
@@ -298,97 +305,198 @@ class TestProgressionFigure:
 
 
 # --------------------------------------------------------------------------- #
-# The wiring
+# The section: behaviour, not source shape
 # --------------------------------------------------------------------------- #
-class TestProgressionWiring:
-    """The tab is present, rendered by name, and in the right place.
+class _RecordingSt:
+    """A ``st`` stand-in that records what the section draws.
 
-    The position matters more than it looks: a plotly chart's element id hashes the
-    page's chart list, so moving a chart relative to another changes that chart's
-    identity and drops any stored selection on it.  The Forecast tab's brush is a
-    live selection, so inserting a chart *before* it would break the brush silently.
+    ``cache_resource``/``cache_data`` pass through to the real decorators so
+    ``progression_sweep_for`` keeps its caching behaviour; everything the
+    section *draws* is recorded instead, which is the behaviour under test.
     """
 
-    def test_the_tab_is_in_the_tab_order(self):
-        order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
-        names = re.findall(r'"([^"]+)"', order)
-        assert "Progression" in names
+    cache_resource = staticmethod(st.cache_resource)
+    cache_data = staticmethod(st.cache_data)
 
-    def test_the_tab_is_unpacked_by_name(self):
-        # The unpack must be by name, not positionally: a positional unpack that was
-        # not updated when a tab was added raises "too many values to unpack" and
-        # takes the whole page down.
-        source = app_source()
-        assert 'tab_progression = tab_by_name["Progression"]' in source
+    def __init__(self):
+        self.session_state: dict = {}
+        self.calls: list = []
 
-    def test_the_body_is_rendered(self):
-        source = app_source()
-        assert re.search(r"^    with tab_progression:", source, re.M)
+    def subheader(self, value, **kwargs):
+        self.calls.append(("subheader", value))
 
-    def test_the_not_ready_branch_has_a_stub(self):
-        source = app_source()
-        assert 'with tabs[TAB_ORDER.index("Progression")]:' in source
+    def info(self, value, **kwargs):
+        self.calls.append(("info", value))
 
-    def test_it_sits_after_forecast(self):
-        # **After**, not before.  A chart inserted before the Forecast tab's brush
-        # would change how many charts precede the brush, changing the brush chart's
-        # element id and silently dropping every selection a reader had made.
-        order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
-        names = re.findall(r'"([^"]+)"', order)
-        assert names.index("Progression") > names.index("Forecast")
+    def warning(self, value, **kwargs):
+        self.calls.append(("warning", value))
 
-    def test_it_does_not_disturb_the_pinned_forecast_ordering(self):
-        # The existing invariant, restated here so a future edit to TAB_ORDER that
-        # breaks it fails next to the tab that caused it.
-        order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
-        names = re.findall(r'"([^"]+)"', order)
-        assert names.index("Forecast") == names.index("Projection") + 1
+    def markdown(self, value, **kwargs):
+        self.calls.append(("markdown", value))
 
-    def test_the_guide_has_an_entry(self):
-        # A guide key with no entry renders nothing at all, so the tab would ship
-        # with no explanation of what its fifty traces mean.
-        block = app_block(r'TAB_GUIDE: Dict\[str, str\] = \{(.*?)\n\}', "TAB_GUIDE")
-        assert '"Progression":' in block
+    def plotly_chart(self, fig, **kwargs):
+        self.calls.append(("plotly_chart", kwargs.get("key"), fig))
 
-    def test_the_guide_copy_names_the_horizon_token(self):
-        # The horizon is quoted through a token so the copy cannot go stale when the
-        # constant changes -- the same rule the other guide tokens follow.
-        source = app_source()
-        assert "[[PROGRESSION_HORIZON]]" in source
-        assert 'replace("[[PROGRESSION_HORIZON]]"' in source
+    def dataframe(self, frame, **kwargs):
+        self.calls.append(("dataframe", frame))
 
-    def test_the_render_is_delegated_to_a_helper(self):
-        # The tab's body must not inline the chart; the renderer is a separate
-        # function so it can be tested and so the tab body stays readable.
-        source = app_source()
-        assert "def render_progression_tab(" in source
-        assert "def build_progression_figure(" in source
+    @contextmanager
+    def spinner(self, value, **kwargs):
+        self.calls.append(("spinner", value))
+        yield
+
+    @contextmanager
+    def expander(self, value, **kwargs):
+        self.calls.append(("expander", value))
+        yield
+
+    def kinds(self):
+        return [kind for kind, *_ in self.calls]
+
+    def values(self, kind):
+        return [rest[0] for k, *rest in self.calls if k == kind]
 
 
-class TestProgressionDoesNotDuplicateControls:
-    """The tab must not draw a control another tab already owns.
+def _section_namespace(fake_st):
+    """The section and everything it calls, exec'd out of ``app.py``."""
+    import plotly.express as px
+    import plotly.graph_objects as go
 
-    ``st.tabs`` renders every body on every pass, so a widget key registered twice
-    in one pass raises ``StreamlitDuplicateElementKey`` and takes down the whole
-    page -- not one tab.  The Projection tab owns the *Projection bars* slider and
-    this tab must read it, never draw it.
+    return load_app_functions(
+        {
+            "render_progression_section",
+            "progression_lengths",
+            "progression_length_step",
+            "progression_sweep_for",
+            "build_progression_figure",
+            "_render_progression_table",
+            "guide",
+            "fill_tokens",
+            "hint",
+            "chart_config",
+        },
+        namespace={
+            "M": M,
+            "st": fake_st,
+            "go": go,
+            "px": px,
+            "MAX_PROGRESSION_LENGTH": MAX_PROGRESSION_LENGTH,
+            "ProgressionSweep": ProgressionSweep,
+            "default_lengths": default_lengths,
+            "progression_paths": progression_paths,
+            "HELP_ICON": "?",
+            "PIPE_LENGTH_FOR_HELP": [240],
+            "SYMBOL_FOR_HELP": ["TEST"],
+            "ROLLING_WINDOW": 20,
+        },
+    )
+
+
+class _NotReadyPipe:
+    ready = False
+    n_bars = 0
+    timeframe = "1m"
+
+
+class TestProgressionSection:
+    """What the section draws, exercised directly.
+
+    The section lives inside the Live poll fragment, which re-fetches from
+    Yahoo on every poll and therefore cannot be driven by a test.  Calling
+    :func:`render_progression_section` itself is the behavioural level: it
+    is the code the fragment runs, with the fetch already done.
     """
 
-    def test_the_progression_tab_draws_no_widget(self):
-        block = app_block(
-            r"(def render_progression_tab\(.*?)\n(?=def |\n# =)",
-            "render_progression_tab",
-        )
-        for widget in ("st.slider(", "st.number_input(", "st.button(",
-                       "st.selectbox(", "st.text_input("):
-            assert widget not in block, (
-                "the Progression tab must not draw %s; st.tabs renders every body on "
-                "every pass, so a duplicated widget key takes down the page" % widget
-            )
+    def test_there_is_no_progression_tab(self):
+        # The demotion is the contract: Progression is Live content, so no
+        # tab bar may ever list it.  Read off the app's own TAB_ORDER rather
+        # than restated, so adding the tab back fails here by name.
+        order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
+        names = re.findall(r'"([^"]+)"', order)
+        assert "Progression" not in names
+        assert "Live" in names
 
-    def test_the_progression_tab_draws_no_ticker_input(self):
-        block = app_block(
-            r"(def render_progression_tab\(.*?)\n(?=def |\n# =)",
-            "render_progression_tab",
+    def test_the_live_fragment_delegates_to_the_section(self):
+        # The one wiring fact that cannot be exercised behaviourally: the
+        # fragment re-fetches, so no test can run it.  Asserted on the AST
+        # call graph rather than on text, so a comment quoting the call
+        # cannot satisfy it and a rename cannot slip past it.
+        import ast
+
+        from apphelpers import app_source
+
+        tree = ast.parse(app_source())
+        live = next(n for n in tree.body
+                    if isinstance(n, ast.FunctionDef) and n.name == "render_live_tab")
+        called = {c.func.id for c in ast.walk(live)
+                  if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)}
+        assert "render_progression_section" in called, (
+            "the Live fragment must delegate the sweep to "
+            "render_progression_section; inlining it there again would put "
+            "the section back behind the Yahoo re-fetch, untestable"
         )
-        assert "render_scope_ticker(" not in block
+
+    def test_a_not_ready_pipeline_draws_the_stub_and_no_chart(self, pipe):
+        fake = _RecordingSt()
+        ns = _section_namespace(fake)
+        ns["render_progression_section"](_NotReadyPipe(), "TEST")
+        assert fake.values("subheader") == ["Progression"]
+        assert any("unavailable" in v for v in fake.values("info"))
+        assert "plotly_chart" not in fake.kinds()
+        assert "dataframe" not in fake.kinds()
+
+    def test_a_ready_pipeline_draws_the_sweep_chart_and_table(self, pipe, sweep):
+        fake = _RecordingSt()
+        ns = _section_namespace(fake)
+        # The sweep is the fixture's, at the fixture's short horizon: the
+        # section's own cache key names the real horizon, but the chart and
+        # table under test are the section's rendering of whatever sweep it
+        # is handed, so the cached helper is replaced with the fixture.
+        ns["progression_sweep_for"] = lambda *a, **k: sweep
+        ns["render_progression_section"](pipe, "TEST")
+
+        charts = [(rest[0], rest[1]) for kind, *rest in fake.calls
+                  if kind == "plotly_chart"]
+        assert len(charts) == 1
+        key, fig = charts[0]
+        assert key == "progression_paths"
+        assert len(fig.data) == 1 + len(sweep.answered) + 1
+        assert "TEST" in fig.layout.title.text
+
+        tables = fake.values("dataframe")
+        assert len(tables) == 1
+        assert len(tables[0]) == len(sweep.paths)
+
+    def test_the_guide_renders_with_the_horizon_substituted(self, pipe):
+        fake = _RecordingSt()
+        ns = _section_namespace(fake)
+        ns["render_progression_section"](_NotReadyPipe(), "TEST")
+        assert "expander" in fake.kinds(), (
+            "the section must draw its guide; an orphaned TAB_GUIDE entry "
+            "renders nothing and ships with no explanation"
+        )
+        guide_text = "\n".join(fake.values("markdown"))
+        assert "fifty different lookbacks" in guide_text
+        assert "[[PROGRESSION_HORIZON]]" not in guide_text, (
+            "the horizon token must be substituted by fill_tokens; a raw "
+            "token on screen is a stale-number bug"
+        )
+        assert "300 bars" in guide_text
+
+    def test_the_section_draws_no_widget(self, pipe):
+        # Behavioural form of the old source grep: run the section and
+        # assert no widget was drawn.  A widget here would register its key
+        # on every Live poll -- the fragment re-runs every 60 seconds -- and
+        # collide with the Live tab's own controls.
+        fake = _RecordingSt()
+        ns = _section_namespace(fake)
+        ns["render_progression_section"](_NotReadyPipe(), "TEST")
+        for widget in ("slider", "number_input", "button", "selectbox",
+                       "text_input", "radio", "checkbox"):
+            assert not hasattr(fake, widget) or widget not in fake.kinds(), widget
+        # The recording fake has no widget methods at all, so reaching this
+        # line already proves none was called; assert the draw list instead.
+        assert set(fake.kinds()) <= {
+            "subheader", "info", "warning", "markdown", "plotly_chart",
+            "dataframe", "spinner", "expander",
+        }

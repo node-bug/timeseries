@@ -27,13 +27,15 @@ import ast
 import logging
 import re
 import sys
+from contextlib import contextmanager
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 import pytest
+import streamlit as st
 
-from apphelpers import app_block, app_source, app_text
+from apphelpers import app_block, app_source, app_text, load_app_functions
 from timeseries import fetch as F
 from timeseries.store import OHLCV, yahoo_symbol
 
@@ -654,11 +656,282 @@ def _finds_div_with_height(source: str) -> bool:
     return False
 
 
+class _TickerSt:
+    """A ``st`` stand-in recording the ticker widgets the helpers draw.
+
+    ``cache_resource``/``cache_data`` pass through so the extracted bodies
+    keep their real decorators; everything drawn is recorded.  Widget keys
+    are claimed on draw, so a write to a widget key raises -- the same rule
+    real Streamlit enforces, and the one the pending-fetch dance exists to
+    route around.
+    """
+
+    cache_resource = staticmethod(st.cache_resource)
+    cache_data = staticmethod(st.cache_data)
+
+    def __init__(self):
+        self.session_state = _WidgetState()
+        self.calls = []
+
+    def error(self, value, **kwargs):
+        self.calls.append(("error", value))
+
+    def success(self, value, **kwargs):
+        self.calls.append(("success", value))
+
+    def markdown(self, value, **kwargs):
+        self.calls.append(("markdown", value))
+
+    def text_input(self, label, **kwargs):
+        key = kwargs.get("key")
+        self.session_state.register_widget(key, kwargs.get("value"))
+        self.calls.append(("text_input", key, kwargs.get("value")))
+        return kwargs.get("value")
+
+    def button(self, label, **kwargs):
+        key = kwargs.get("key")
+        self.session_state.register_widget(key)
+        self.calls.append(("button", key, label))
+        return False
+
+    def rerun(self):
+        self.calls.append(("rerun",))
+
+    @contextmanager
+    def spinner(self, value, **kwargs):
+        self.calls.append(("spinner", value))
+        yield
+
+    def columns(self, spec, **kwargs):
+        class _Ctx:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        return [_Ctx(), _Ctx(), _Ctx()]
+
+
+class _WidgetState(dict):
+    """Session state that refuses writes to registered widget keys."""
+
+    def __init__(self):
+        super().__init__()
+        self.widget_keys = set()
+
+    def register_widget(self, key, value=None):
+        if key:
+            self.widget_keys.add(key)
+        if value is not None and key not in self:
+            dict.__setitem__(self, key, value)
+        return self.get(key)
+
+    def __setitem__(self, key, value):
+        if key in self.widget_keys:
+            raise AssertionError(
+                "write to widget key %r; Streamlit forbids it" % (key,))
+        dict.__setitem__(self, key, value)
+
+
+def _ticker_namespace(fake_st):
+    """The ticker helpers, exec'd out of ``app.py`` against ``fake_st``."""
+    return load_app_functions(
+        {
+            "resolve_ticker",
+            "_scope_keys",
+            "_recent_tickers",
+            "_add_recent_ticker",
+            "reset_query_state",
+            "render_ticker_input",
+            "render_scope_ticker",
+            "ResolvedScope",
+            "_FetchFailure",
+            "tabs_key",
+        },
+        namespace={
+            "st": fake_st,
+            "F": F,
+            # STALE_KEYS names its members through other constants, so the
+            # loader's literal-only constant pass cannot build it.  Supplied
+            # here from the same names the app declares them under.
+            "STALE_KEYS": (
+                "run_signature", "run_output", "sel", "sel_price_view",
+                "applied_query_span", "_forecast_selection",
+                "sel_forecast_view", "run_forecast", "forecast_applied_span",
+            ),
+        },
+    )
+
+
+class _OkFetch:
+    ok = True
+    errors = []
+    timeframe = "1m"
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+
+    def summary(self):
+        return "%s ok" % self.symbol
+
+
+class _FailFetch:
+    ok = False
+    errors = ["no bars"]
+    timeframe = "1m"
+
+    def __init__(self, symbol):
+        self.symbol = symbol
+
+    def summary(self):
+        return "No bars returned for %s" % self.symbol
+
+
+class TestTickerPickerBehaviour:
+    """The unified ticker picker, exercised rather than grepped.
+
+    There is one ticker for the whole page (commit ``2df02f078``): one
+    durable key, one sidebar input, one pipeline.  These tests run the
+    app's own ``resolve_ticker`` / ``render_ticker_input`` /
+    ``reset_query_state`` against a recording ``st`` and assert what they
+    *do* -- seed, latch, park, consume, reset -- instead of asserting that
+    particular lines appear in the source, which is what broke on every
+    rename without ever indicating whether behaviour had changed.
+    """
+
+    def test_there_is_one_durable_key_and_it_is_not_a_widget_key(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        assert ns["TICKER_KEY"] == "active_ticker"
+        assert ns["TICKER_INPUT_KEY"] not in (
+            ns["TICKER_KEY"], ns["TICKER_FETCH_KEY"])
+        assert ns["TICKER_FETCH_KEY"] != ns["TICKER_KEY"]
+        # Every scope resolves to the same durable key: there is no second
+        # ticker to hold, so no scope may name a different one.
+        for scope in ("app", "price", "forecast"):
+            ticker_key, _ = ns["_scope_keys"](scope)
+            assert ticker_key == ns["TICKER_KEY"], scope
+
+    def test_the_seed_latches_from_the_default(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        resolved = ns["resolve_ticker"]("price")
+        assert resolved.symbol == ns["DEFAULT_SYMBOL"]
+        assert resolved.timeframe == "1m"
+        # The latch: once a symbol is in force, resolving again never
+        # re-seeds over it.
+        fake.session_state[ns["TICKER_KEY"]] = "MSFT"
+        assert ns["resolve_ticker"]("price").symbol == "MSFT"
+
+    def test_a_pending_fetch_is_consumed_exactly_once(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        calls = []
+
+        def fake_fetch(symbol, refresh=False, timeframe=None, **kwargs):
+            calls.append((symbol, refresh, timeframe))
+            return _OkFetch(symbol)
+
+        ns["fetch_ticker_cached"] = fake_fetch
+        ns["resolve_ticker"]("price")  # seed
+        pending = ns["TICKER_KEY"] + ns["PENDING_SUFFIX"]
+        fake.session_state[pending + "_symbol"] = "aapl"
+        fake.session_state[pending] = True
+
+        resolved = ns["resolve_ticker"]("price")
+        assert resolved.symbol == "AAPL"
+        assert calls == [("AAPL", True, "1m")]
+        assert ns["TICKER_KEY"] + ns["PENDING_SUFFIX"] not in fake.session_state
+        # A second resolve without a new pending flag must not re-fetch.
+        ns["resolve_ticker"]("price")
+        assert len(calls) == 1
+
+    def test_a_failed_fetch_keeps_the_symbol_in_force(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        ns["fetch_ticker_cached"] = (
+            lambda symbol, **kw: _FailFetch(symbol))
+        ns["resolve_ticker"]("price")  # seed BTC-USD
+        # The button parks the proposal beside the pending flag; the durable
+        # key still holds the symbol in force.
+        pending = ns["TICKER_KEY"] + ns["PENDING_SUFFIX"]
+        fake.session_state[pending + "_symbol"] = "NOSUCHTICKERXYZ"
+        fake.session_state[pending] = True
+
+        resolved = ns["resolve_ticker"]("price")
+        assert resolved.symbol == "BTC-USD", (
+            "a fetch with no bars must not adopt the typed symbol; every "
+            "tab would then chart an empty archive under its name"
+        )
+        assert fake.session_state[ns["TICKER_KEY"]] == "BTC-USD"
+        result = ns["FETCH_RESULTS"][ns["TICKER_KEY"]]
+        assert result.symbol == "NOSUCHTICKERXYZ"
+
+    def test_a_switch_clears_stale_state_and_bumps_the_tab_generation(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        ns["fetch_ticker_cached"] = (
+            lambda symbol, **kw: _OkFetch(symbol))
+        ns["resolve_ticker"]("price")  # seed
+        # State tied to the previous archive, namespaced by resolution.
+        fake.session_state["run_signature_@tf1m"] = "old"
+        fake.session_state["sel_price_view_@tf1m"] = "old"
+        fake.session_state["sel_forecast_view_@tf1m"] = "old"
+        generation_before = fake.session_state.get(ns["TABS_GENERATION_KEY"], 0)
+
+        pending = ns["TICKER_KEY"] + ns["PENDING_SUFFIX"]
+        fake.session_state[pending + "_symbol"] = "MSFT"
+        fake.session_state[pending] = True
+        ns["resolve_ticker"]("price")
+
+        assert "run_signature_@tf1m" not in fake.session_state
+        assert "sel_price_view_@tf1m" not in fake.session_state
+        assert "sel_forecast_view_@tf1m" not in fake.session_state
+        assert fake.session_state[ns["TICKER_KEY"]] == "MSFT"
+        assert fake.session_state[ns["TABS_GENERATION_KEY"]] == (
+            generation_before + 1)
+        assert ns["tabs_key"]().endswith(":%d" % (generation_before + 1))
+
+    def test_the_input_draws_once_with_the_app_keys(self):
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        ns["resolve_ticker"]("price")  # seed, as main() does before drawing
+        fake.calls.clear()
+
+        out = ns["render_ticker_input"]("app")
+
+        inputs = [c for c in fake.calls if c[0] == "text_input"]
+        buttons = [c for c in fake.calls if c[0] == "button"]
+        assert len(inputs) == 1, inputs
+        assert inputs[0][1] == "appticker_input"
+        assert len(buttons) == 1, buttons
+        assert buttons[0][1] == "appticker_fetch"
+        assert out == ns["DEFAULT_SYMBOL"]
+
+    def test_the_forecast_scope_draws_no_second_input(self):
+        # The dead scope must stay dead behaviourally: drawing the forecast
+        # input would register a second text box in the same pass.
+        fake = _TickerSt()
+        ns = _ticker_namespace(fake)
+        ns["resolve_ticker"]("price")
+        fake.calls.clear()
+        ns["render_ticker_input"]("app")
+        keys = [c[1] for c in fake.calls if c[0] in ("text_input", "button")]
+        assert "forecastticker_input" not in keys
+        assert "forecastticker_fetch" not in keys
+
+
 class TestAppWiring:
     """Static checks on `app.py`, which cannot be imported -- importing runs the UI.
 
     Reads the source and asserts the shape, via the shared `apphelpers` accessors,
     rather than refactoring a large script to make one line importable.
+
+    The ticker picker's *behaviour* is pinned in
+    :class:`TestTickerPickerBehaviour` above; what remains here is the
+    wiring that behaviour cannot reach -- call-site counts and orderings
+    inside ``main()``, which no test can drive without a Yahoo fetch.
     """
 
     def test_tabs_are_unpacked_by_name_not_positionally(self):
@@ -688,57 +961,50 @@ class TestAppWiring:
             key = 'tab_by_name["%s"]' % name
             assert key in src, "TAB_ORDER lists %r but nothing renders it" % name
 
-    def test_main_resolves_both_tickers_before_drawing_anything(self):
-        """Both symbols come from :func:`resolve_ticker`, above the tab bar.
+    def test_main_resolves_the_ticker_before_drawing_anything(self):
+        """The symbol comes from :func:`resolve_ticker`, above the tab bar.
 
-        The ticker inputs are drawn *above* the tabs but ``main()`` needs both symbols
-        to build the two pipelines, which is before any widget exists.  So the
-        resolution happens first, from ``session_state``, and only the drawing happens
-        later.  A version that resolved the symbols inside the tab bodies would build
-        its pipelines from the *previous* ticker's bars -- a whole render out of date,
-        silently.
+        The ticker input is drawn in the sidebar but ``main()`` needs the symbol
+        to build the pipeline, which is before any widget exists.  So the
+        resolution happens first, from ``session_state``, and only the drawing
+        happens later.  A version that resolved the symbol inside the tab bodies
+        would build its pipeline from the *previous* ticker's bars -- a whole
+        render out of date, silently.
 
-        Price first, because it gates the page: a Forecast that fails to resolve must
-        not stop the tape from being chartable.
+        There is one ticker now (commit ``2df02f078``): the old forecast scope
+        resolved a symbol the pipeline was never built from, so it was removed
+        rather than left half-wired.
         """
-        body = app_text(r"def main\(.*?\n(?=\ndef |\Z)", "main()")
+        body = app_text(r"def main\(.*\n(?=\ndef |\Z)", "main()")
         assert 'price_scope = resolve_ticker("price")' in body, (
-            "main() must resolve the Price scope itself; reading it from the sidebar "
+            "main() must resolve the ticker itself; reading it from the sidebar "
             "reintroduces a second source of truth"
         )
-        assert 'forecast_scope = resolve_ticker("forecast")' in body
-        # Each scope resolves to a *pair* now, so the symbol and the resolution both
-        # come from the one call.  Asserting the pair is unpacked is what stops a
-        # resolution being threaded separately and disagreeing with its symbol.
+        assert 'resolve_ticker("forecast")' not in body, (
+            "the forecast scope is dead code: it resolved a symbol the pipeline "
+            "was never built from, so the Forecast tabs could label one ticker's "
+            "chart with another's name"
+        )
         assert "symbol = price_scope.symbol if price_scope is not None else None" in body
         # **One resolution for the session, read from the session gate** rather than
-        # off either scope.  Reading it off a scope is what allowed the two tabs to
-        # hold different resolutions, and a resolution that can differ from the one the
+        # off the scope.  Reading it off a scope is what allowed the tabs to hold
+        # different resolutions, and a resolution that can differ from the one the
         # page title names is the bug this arrangement exists to remove.
         assert "tf = _tf()" in body
-        assert "forecast_tf = tf" in body
-        assert "price_scope.tf" not in body and "forecast_scope.tf" not in body
-        # Both must precede the pipelines that consume them.  The cache key is
+        assert "forecast_tf" not in body
+        assert "price_scope.tf" not in body
+        # The resolve must precede the pipeline that consumes it.  The cache key is
         # ``"<SYMBOL>@<TF>"`` rather than the bare symbol, so the ordering is pinned
         # against the key rather than against the symbol -- a bare symbol here would
         # let a daily pipeline be served under the entry built from 1-minute bars.
         pipe_at = body.index('"{}@{}".format(symbol, tf.key)')
         assert body.index('resolve_ticker("price")') < pipe_at, (
-            "the Price ticker must be resolved before its pipeline is built"
-        )
-        fcst_pipe_at = body.index('"{}@{}".format(forecast_symbol, forecast_tf.key)')
-        assert body.index('resolve_ticker("forecast")') < fcst_pipe_at, (
-            "the Forecast ticker must be resolved before its pipeline is built"
+            "the ticker must be resolved before its pipeline is built"
         )
         # The resolution must reach the pipeline too, or the bars are downloaded at one
         # resolution and matched as though they were another.
         assert body.index("ACTIVE_TIMEFRAME[0] = chosen.key") < pipe_at, (
             "the active resolution must be published before any pipeline is built"
-        )
-        assert (body.index('resolve_ticker("price")')
-                < body.index('resolve_ticker("forecast")') < pipe_at), (
-            "Price is resolved first because it gates the page; a Forecast problem "
-            "must not stop the tape being charted"
         )
 
     def test_nothing_renders_until_a_ticker_is_loaded(self):
@@ -756,9 +1022,8 @@ class TestAppWiring:
         # draws its box would keep the wrong label forever -- so the recovery block is
         # sliced from the guard to the title, not to the second resolve.
         assert (main_body.index('resolve_ticker("price")')
-                < main_body.index('resolve_ticker("forecast")')
                 < main_body.index("if not symbol:")), (
-            "both scopes must be resolved before the guard draws the recovery tab; "
+            "the ticker must be resolved before the guard draws the recovery tab; "
             "seeded afterwards, its input is permanently mislabelled"
         )
         guard_at = main_body.index("if not symbol:")
@@ -776,7 +1041,9 @@ class TestAppWiring:
         # And the sidebar must no longer be what gates the page -- it carries the
         # scoring dial only.
         sidebar = app_text(r"def render_sidebar\(.*?\n(?=\ndef )", "render_sidebar")
-        assert "resolve_ticker" not in sidebar, (
+        # Matched on the call, not the name: the sidebar's comments legitimately
+        # mention ``resolve_ticker`` when explaining the pending-flag dance.
+        assert not re.search(r"resolve_ticker\(", sidebar), (
             "the sidebar must not fetch or resolve tickers; each tab draws its own "
             "input, and a second resolution path is a second source of truth"
         )
@@ -785,28 +1052,20 @@ class TestAppWiring:
         )
 
     def test_each_tab_draws_its_own_ticker_input(self):
-        """Price and Forecast each carry their own input, inside themselves.
+        """There is one ticker input, in the sidebar -- no tab draws its own.
 
-        A helper nobody renders is dead code that reads as a working feature, so both
-        call sites are asserted.  And they must be in the *tab bodies*: ``st.tabs``
-        renders every body on every rerun but shows one at a time, which is exactly why
-        a tab-local input is the thing a reader looking at that tab's charts will find,
-        and why an input parked outside the tab would govern a chart it is not above.
-
-        The two scopes must not collide, or the second draw raises
-        ``StreamlitDuplicateElementId`` -- ``st.tabs`` renders both bodies every pass.
+        Commit ``2df02f078`` unified the page on a single sidebar ticker.
+        The old per-tab inputs (Price's own, Forecast's own) are gone: the
+        forecast scope resolved a symbol the pipeline was never built from,
+        so it was removed rather than left half-wired.  No tab body may draw
+        ``render_scope_ticker`` at all -- the sidebar's ``render_ticker_input``
+        is the one draw, and a second draw of the same widget key in one pass
+        would raise ``StreamlitDuplicateElementKey``.
         """
         src = app_source()
 
         def tab_body(name):
-            """One tab's body, as text, delimited by the *next* ``with tab_`` line.
-
-            Sliced between tab markers rather than parsed, so the boundaries have to be
-            statement starts -- a naive slice between two ``with tab_`` substrings can
-            begin mid-block and will not parse.  Each marker is therefore located as a
-            whole line, which is where ``main()`` writes them, and the body runs to the
-            next one.
-            """
+            """One tab's body, as text, delimited by the *next* ``with tab_`` line."""
             lines = src.split("\n")
             starts = [i for i, ln in enumerate(lines)
                       if ln.startswith("    with tab_%s:" % name)]
@@ -818,153 +1077,38 @@ class TestAppWiring:
             later = [i for i, ln in enumerate(lines)
                      if ln.startswith("    with tab_") and i > begin]
             end = later[0] if later else len(lines)
-            # Dedented: a slice taken from the middle of ``main()`` keeps ``main()``'s
-            # own four-space indent, and a fragment at column 4 does not parse on its
-            # own.  Common leading whitespace is stripped so the body can be handed
-            # straight to ``ast.parse``.
             body = lines[begin:end]
             pad = min((len(ln) - len(ln.lstrip()) for ln in body if ln.strip()),
                       default=0)
             return "\n".join(ln[pad:] if ln.strip() else "" for ln in body)
 
-        price_body = tab_body("price")
-        # **The Forecast input lives on the *Forecast* tab**, which is the tab that
-        # does the work -- it carries the brush, the search settings and the evidence
-        # table.  ``tab_body`` is called with the *variable* name rather than the tab
-        # label, because ``with tab_forecast:`` is what ``main()`` writes.
-        forecast_body = tab_body("forecast")
-        # Kept alongside so the split cannot quietly put the input back on Projection.
-        reference_body = tab_body("projection")
-
-        # Matched on the scope argument alone, not on the exact indentation of the
-        # call: a whitespace-exact needle here fails on a reformat rather than on a
-        # behaviour change, which is how a wiring test starts being ignored.
-        def draws(body, scope):
-            return re.search(r'render_scope_ticker\(\s*"%s"' % scope, body) is not None
-
-        assert draws(price_body, "price"), (
-            "the Price tab must draw its own input; without it the tape has no way to "
-            "change instrument"
-        )
-        assert draws(forecast_body, "forecast"), (
-            "the *Forecast* tab must draw the Forecast input; without it the tab "
-            "can only ever follow the Price ticker"
-        )
-        # **The Projection tab must draw neither input.**  It is a fixed reference and
-        # takes no reader input.  Asserting this is what stops the input drifting back
-        # onto it -- which would register ``ticker_input_forecast`` twice per pass and
-        # raise ``StreamlitDuplicateElementKey``, taking down the whole page rather
-        # than one tab.  No source-level test of the stubs could have caught that one
-        # (see ``TestTheRealAppRuns``); what this catches is the *drift*, early.
-        assert not draws(reference_body, "forecast"), (
-            "the Projection tab is a fixed reference and must draw no input; drawing it "
-            "here as well would register ticker_input_forecast twice in one pass"
-        )
-        assert not draws(reference_body, "price"), (
-            "the Price input must not live on the Projection tab either"
-        )
-        # And the *right* scope in the *right* body -- a Forecast input in the Price
-        # tab would be the worst version of this bug: it works, and it is on the wrong
-        # screen.
-        assert not draws(price_body, "forecast"), (
-            "the Forecast input must not live in the Price tab; st.tabs shows one "
-            "body at a time, so it would be invisible exactly when it is needed"
-        )
-        assert not draws(forecast_body, "price"), (
-            "the Price input must not live on the Forecast tab, for the same reason"
-        )
-
-        # **Exactly one tab body may draw the forecast input.**  ``st.tabs`` renders
-        # every body on every pass, so two draws of the same scope in one pass is the
-        # duplicate-key crash regardless of whether either one is individually right.
-        drawers = [name for name, body in
-                   (("price", price_body), ("projection", reference_body),
-                    ("forecast", forecast_body))
-                   if draws(body, "forecast")]
-        assert drawers == ["forecast"], (
-            "exactly one tab body may draw the forecast input, found %r" % (drawers,)
-        )
-
-        # **The Forecast input must come before the availability gate**, on the live
-        # path as well as in the not-ready branch.  Everything below it is conditional
-        # on ``forecast_pipe``, so an input drawn after the gate is invisible to the
-        # one reader who needs it -- the one whose forecast ticker failed to load, and
-        # who is being told to go and load one.  Verified by mutation: moving the call
-        # inside the ``else`` leaves every other assertion in this file green.
-        gate_at = forecast_body.index("if forecast_pipe is None:")
-        assert forecast_body.index("render_scope_ticker(") < gate_at, (
-            "the Forecast input must be drawn before the `forecast_pipe is None` gate; "
-            "after it, a reader with no forecast ticker is told to load one with no "
-            "box on screen to do it"
-        )
-        # The input must precede the charts it governs, or it is below the fold.
-        #
-        # **Compared by line number from the AST, not by substring.**  The comment
-        # block above each call explains exactly this ordering and therefore names both
-        # the input and the guide -- so `body.index('guide("Price")')` finds the prose
-        # first and the assertion compares a call against its own explanation.  This is
-        # the exact hazard `apphelpers.app_called_names` exists to avoid, and the reason
-        # an ordering assertion on commented source has to be positional.
-        #
-        # Scoped to *each tab's own body*, not to the file.  ``guide`` is also called
-        # from ``_render_search_controls``, which runs long before the tab bar, so a
-        # whole-file "first call" comparison measures a helper against the tabs and
-        # fails on correct code.
-        def calls_in(body_text):
-            """Every called *name* in source order, for one slice of the file.
-
-            ``ast.walk`` is breadth-first and gives **no ordering guarantee**, so its
-            output cannot answer "which came first" -- it happens to look right often
-            enough that a test written on it passes until the tree shape changes.  The
-            nodes are sorted by position here instead, which is the property the
-            assertion is actually about.  (The slice is already delimited by the tab
-            markers, so the file's own offset cancels out.)
-            """
-            nodes = [n for n in ast.walk(ast.parse(body_text))
-                     if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)]
-            return [n.func.id for n in sorted(nodes, key=lambda n: n.lineno)]
-
-        for body, scope in ((price_body, "Price"), (forecast_body, "Forecast")):
-            names = calls_in(body)
-            assert "render_scope_ticker" in names, (
-                "%s tab body has no ticker input" % scope
+        for name in ("price", "projection", "forecast"):
+            body = tab_body(name)
+            assert "render_scope_ticker(" not in body, (
+                "the %s tab must draw no ticker input; there is one, in the "
+                "sidebar, and a second draw of its key in one pass raises "
+                "StreamlitDuplicateElementKey" % name
             )
-            assert names.index("render_scope_ticker") < names.index("guide"), (
-                "the %s input must be drawn before its guide; the guide is the long "
-                "collapsed how-to, and an input below it is below the fold" % scope
-            )
+
+        # The one input lives in the sidebar.
+        sidebar = app_text(r"def render_sidebar\(.*\n(?=\ndef )", "render_sidebar")
+        assert 'render_ticker_input("app")' in sidebar, (
+            "the sidebar must draw the one ticker input"
+        )
 
     def test_the_ticker_input_is_drawn_even_when_the_tab_is_disabled(self):
         """A tab that says "not enough data" must still offer a way to try another name.
 
-        Both messages in the not-ready branch describe the *archive*, and switching
-        ticker is the remedy they should be pointing at.  With the input gated behind
-        the same check it protects, the tab says "use a liquid symbol" and provides no
-        way to do it -- and the reader has to know that a box they cannot see exists.
-
-        Asserted per branch because each covers a different archive: Price's own is too
-        thin, and Forecast's may be fine while Price's is not.
-
-        **The forecast input is on *Forecast*, not on Projection**, so the two stubs
-        are sliced separately and each is checked against what it *should* hold.  The
-        previous version sliced ``Forecast`` → ``Backtest`` and found the input there;
-        after the split that span holds the reference stub and the interactive one, so
-        the same slice would have kept passing for the wrong reason -- it would find the
-        input in *Forecast* while claiming Projection had it.  Slicing each stub to
-        the next marker is what makes the assertion mean what it says.
+        The not-ready branch is entered because the one archive is too thin.
+        The Price stub draws the ticker input -- switching ticker is the
+        remedy its own message recommends, and with the input gated behind
+        the same check it protects, the tab says "use a liquid symbol" and
+        provides no way to do it.  The Projection and Forecast stubs draw no
+        input: there is one ticker, in the sidebar, and drawing it again here
+        would register its key twice in one pass.
         """
         src = app_source()
 
-        # **Every marker that actually exists**, found from the source rather than
-        # listed here.  A hard-coded list is wrong the moment a tab is added without a
-        # not-ready stub -- ``src.index`` would raise ``ValueError`` on a missing name
-        # and report it as a wiring failure, which reads as "the tab bar is broken"
-        # when the tab bar is fine.  Deriving them also means a new stub is covered
-        # without touching this test.
-        #
-        # ``re.M`` with ``^[ \t]*`` rather than ``^``: these bodies are indented inside
-        # ``main()``, so a bare ``^`` would anchor to column 0 and find nothing --
-        # which surfaces as an empty ``markers`` list and every stub reported missing.
         markers = sorted((m.start(), m.group(1)) for m in re.finditer(
             r'^[ \t]*with tabs\[TAB_ORDER\.index\("([^"]+)"\)\]:', src, re.M))
 
@@ -979,34 +1123,10 @@ class TestAppWiring:
             "the not-ready Price tab must still draw its input; switching ticker is "
             "the remedy its own message recommends"
         )
-        # The Projection stub is a fixed reference: an input here would double-register
-        # the forecast key on this branch, which is the crash this test's own docstring
-        # describes.
-        assert "render_scope_ticker(" not in stub("Projection"), (
-            "the not-ready Projection tab is a fixed reference and must draw no input; "
-            "the key belongs to Forecast alone"
-        )
-        fcst = stub("Forecast")
-        assert re.search(r'render_scope_ticker\(\s*"forecast",', fcst), (
-            "the not-ready Forecast tab must still draw the Forecast input"
-        )
-        # ...and it must come *before* the gate, or the gate protects the very control
-        # that would fix what it is complaining about.
-        assert fcst.index("render_scope_ticker(") < fcst.index("if forecast_pipe is None:"), (
-            "the Forecast input must be drawn before the availability gate; after it, "
-            "a reader with no forecast ticker has no way to load one"
-        )
-        # Both stubs must be gated on the Forecast pipeline rather than the Price one.
-        # This branch is entered *because* Price is too thin, which says nothing about
-        # Forecast's own archive -- reading ``pipe.ready`` here would switch off a tab
-        # whose bars are perfectly good.
         for name in ("Projection", "Forecast"):
-            body = stub(name)
-            assert "forecast_pipe is None" in body, (
-                "the not-ready %s stub must gate on the Forecast pipeline" % name
-            )
-            assert "not pipe.ready" not in body, (
-                "the not-ready %s stub must not gate on the Price pipeline" % name
+            assert "render_scope_ticker(" not in stub(name), (
+                "the not-ready %s stub must draw no input; the one ticker input "
+                "lives in the sidebar and a second draw would duplicate its key" % name
             )
 
     def test_the_fetch_button_is_not_nudged_with_a_magic_spacer(self):
@@ -1103,28 +1223,34 @@ class TestAppWiring:
             "the text box's own key is a widget and is read-only"
         )
 
-    def test_the_two_scopes_use_disjoint_session_keys(self):
-        """Neither scope may touch the other's state.
+    def test_the_one_scope_uses_one_set_of_session_keys(self):
+        """There is one ticker scope, so there is one set of keys.
 
-        ``st.tabs`` renders every tab body on **every** rerun, so two un-keyed widgets
-        of the same name would raise ``StreamlitDuplicateElementId`` rather than
-        merely collide -- and a shared ticker key would mean the last panel rendered
-        silently overwrote the first one's instrument, which is the bug this split is
-        meant to prevent.
+        The two-scope era declared six per-scope keys (a durable ticker key
+        and two widget keys per scope).  With one ticker there is exactly
+        one durable key and its two widget keys, and they must not collide:
+        a shared key would mean the text box and the Fetch button overwrite
+        each other.
         """
         src = app_source()
         declared = dict(re.findall(
-            r'^(PRICE_TICKER_KEY|PRICE_TICKER_INPUT_KEY|PRICE_TICKER_FETCH_KEY'
-            r'|FORECAST_TICKER_KEY|FORECAST_TICKER_INPUT_KEY|FORECAST_TICKER_FETCH_KEY)'
+            r'^(TICKER_KEY|TICKER_INPUT_KEY|TICKER_FETCH_KEY)'
             r'\s*=\s*"([^"]+)"', src, re.M))
-        assert len(declared) == 6, (
-            "all six per-scope keys must be declared; found %d: %r"
-            % (len(declared), declared)
+        assert len(declared) == 3, (
+            "the one scope must declare its durable key and two widget keys; "
+            "found %d: %r" % (len(declared), declared)
         )
-        assert len(set(declared.values())) == 6, (
-            "the two ticker scopes share a session key, so one tab can overwrite "
-            "the other's instrument: %r" % declared
+        assert len(set(declared.values())) == 3, (
+            "the ticker keys collide with each other: %r" % declared
         )
+        # The dead per-scope constants must not come back.
+        for dead in ("PRICE_TICKER_KEY", "FORECAST_TICKER_KEY",
+                     "PRICE_TICKER_INPUT_KEY", "FORECAST_TICKER_INPUT_KEY",
+                     "PRICE_TICKER_FETCH_KEY", "FORECAST_TICKER_FETCH_KEY"):
+            assert not re.search(r"^%s\s*=" % dead, src, re.M), (
+                "%s is dead code from the two-scope era and must not be "
+                "redeclared" % dead
+            )
 
     def test_the_ticker_key_is_not_a_widget_key(self):
         """The symbol in force must live under a **non-widget** key.
@@ -1136,83 +1262,65 @@ class TestAppWiring:
         instrument.  The non-widget key survives the wipe and is what the box reads
         back.
 
-        So the three keys per scope are not redundant: one is durable state, two are
-        widgets.
+        So the three keys are not redundant: one is durable state, two are widgets.
         """
         src = app_source()
         widget_keys = dict(re.findall(
-            r'^(PRICE_TICKER_INPUT_KEY|PRICE_TICKER_FETCH_KEY'
-            r'|FORECAST_TICKER_INPUT_KEY|FORECAST_TICKER_FETCH_KEY)'
+            r'^(TICKER_INPUT_KEY|TICKER_FETCH_KEY)'
             r'\s*=\s*"([^"]+)"', src, re.M))
         ticker_keys = dict(re.findall(
-            r'^(PRICE_TICKER_KEY|FORECAST_TICKER_KEY)\s*=\s*"([^"]+)"', src, re.M))
-        assert len(widget_keys) == 4 and len(ticker_keys) == 2, (
-            "expected two durable ticker keys and four widget keys, got %r / %r"
+            r'^(TICKER_KEY)\s*=\s*"([^"]+)"', src, re.M))
+        assert len(widget_keys) == 2 and len(ticker_keys) == 1, (
+            "expected one durable ticker key and two widget keys, got %r / %r"
             % (ticker_keys, widget_keys)
         )
-        # The box and the button of one scope must not collide with each other either.
-        assert len(set(widget_keys.values())) == 4, (
-            "a scope reuses one key for its text box and its Fetch button: %r"
-            % widget_keys
+        # The box and the button must not collide with each other either.
+        assert len(set(widget_keys.values())) == 2, (
+            "the text box and its Fetch button share a key: %r" % widget_keys
+        )
+        assert ticker_keys["TICKER_KEY"] not in widget_keys.values(), (
+            "the durable ticker key must differ from both widget keys"
         )
 
-    def test_forecast_seeds_on_price_only_while_it_has_none(self):
+    def test_the_ticker_seeds_from_the_default_only_while_it_has_none(self):
         """The seed is a one-way latch, not a running subscription.
 
-        Two properties, and the second is the one that matters:
-
-        * **It seeds**, so a reader who never touches the Forecast panel still gets a
-          working tab rather than an empty one -- and it seeds on the Price symbol, so
-          the fetch is a cache hit rather than a second download of the same bars.
-        * **It does not re-seed**, because ``seed_scope`` is consulted only when the
-          scope's own ticker key is *absent*.  A version that re-derived Forecast's
-          ticker from Price on every render would re-couple the two tabs the moment
-          Price was re-fetched, which is the coupling this change exists to remove.
+        On first load there is no ticker in force, so ``resolve_ticker``
+        seeds the durable key from :data:`DEFAULT_SYMBOL`.  Once a symbol is
+        in force the seed is never re-applied: re-deriving it on every render
+        would undo a reader's Fetch.  There is one scope now, so there is no
+        second scope to seed from -- the old forecast scope seeded on Price,
+        and was removed with the scope itself.
         """
         src = app_source()
-        body = app_block(r"def resolve_ticker\(.*?\n(?=\ndef )", "resolve_ticker")
-        assert "seed_scope" in body, (
-            "resolve_ticker must resolve the seed from the scope's declared seed_scope"
-        )
-        # The write is inside the "if this scope has no ticker" guard, so the latch is
+        body = app_block(r"def resolve_ticker\(.*\n(?=\ndef )", "resolve_ticker")
+        # The write is inside the "no ticker in force yet" guard, so the latch is
         # real.  Asserting the guard is the part that cannot be satisfied by a
         # re-derivation elsewhere in the function.
         assert re.search(
             r"if ticker_key not in st\.session_state:.*?st\.session_state\[ticker_key\]",
             body, re.S,
         ), (
-            "the seed must be applied only when this scope has no ticker of its own; "
-            "an unconditional assignment re-couples Forecast to Price"
+            "the seed must be applied only when no ticker is in force yet; "
+            "an unconditional assignment would undo a reader's Fetch"
         )
-        # And Price must be the one that seeds, not the other way round.
-        scopes = re.search(r"FETCH_SCOPES: Dict\[str, Dict\[str, str\]\] = \{(.*?)\n\}",
-                           src, re.S)
-        assert scopes, "FETCH_SCOPES not found"
-        body_s = scopes.group(1)
-        price_block = body_s.split('"forecast":')[0]
-        assert '"seed_scope": ""' in price_block, (
-            "the Price scope must not seed on anything -- it is the seed source"
+        assert "DEFAULT_SYMBOL" in body, (
+            "the seed must come from DEFAULT_SYMBOL, the one declared default"
         )
-        assert '"seed_scope": "price"' in body_s.split('"forecast":')[1], (
-            "the Forecast scope must seed on the Price scope"
+        assert "seed_scope" not in body, (
+            "seed_scope belonged to the two-scope era; with one scope there is "
+            "nothing to seed from but the default"
         )
 
     def test_the_seed_is_resolved_before_the_text_box_is_drawn(self):
-        """The box must show the symbol the tab is actually built on.
+        """The box must show the symbol the page is actually built on.
 
         **This is a real bug this assertion was written after finding, not a
         hypothetical.**  A keyed widget's ``value=`` is ignored once its key has been
         registered, so seeding the ticker key *after* the ``text_input`` call locks the
         box to whatever the fallback was on the very first paint -- and it never
         converges, because every later rerun finds the key already present and skips
-        the seed.  Measured with Price on AAPL and Forecast unseeded:
-
-            paint 1 -> box='BTC-USD'  in force='AAPL'
-            paint 2 -> box='BTC-USD'  in force='AAPL'   <- still wrong
-
-        The Forecast tab would chart AAPL behind a box reading BTC-USD, indefinitely.
-        The latch itself is correct; only its *position* is wrong, which is why nothing
-        else in this file can see it.
+        the seed.
 
         Asserted across the two functions, because the ordering that matters is now
         *between* them: the seed lives in ``resolve_ticker`` and the widget in
@@ -1220,28 +1328,26 @@ class TestAppWiring:
         only within one function would pass against the broken version, where the seed
         sat in the same function but below the widget.
         """
-        main_body = app_text(r"def main\(.*?\n(?=\ndef |\Z)", "main()")
-        # The seed is resolved for BOTH scopes at the top of ``main()``, above the tab
-        # bar.  That is the whole ordering requirement: the seed has to be written
-        # before any widget reads it as ``value=``, and every widget now lives *inside*
-        # a tab, which is drawn after both.
-        price_at = main_body.index('resolve_ticker("price")')
-        fcst_at = main_body.index('resolve_ticker("forecast")')
+        main_body = app_text(r"def main\(.*\n(?=\ndef |\Z)", "main()")
+        # The seed is resolved at the top of ``main()``, above the tab bar.  That
+        # is the whole ordering requirement: the seed has to be written before
+        # any widget reads it as ``value=``, and the sidebar widget is drawn
+        # after it.
+        resolve_at = main_body.index('resolve_ticker("price")')
         tabs_at = main_body.index("st.tabs(")
-        assert price_at < fcst_at < tabs_at, (
-            "both scopes must be seeded before the tab bar draws any widget; seeded "
+        assert resolve_at < tabs_at, (
+            "the ticker must be seeded before the tab bar draws any widget; seeded "
             "afterwards, the widget keeps its fallback value forever and the box "
             "disagrees with the archive behind it"
         )
         # And within the input helper, the box must read that key directly rather than
         # through a fallback, so a missing key cannot silently render the module
-        # default -- which is what produced a permanent BTC-USD label over an AAPL
-        # chart.
-        draw = app_text(r"def render_ticker_input\(.*?\n(?=\ndef )",
+        # default.
+        draw = app_text(r"def render_ticker_input\(.*\n(?=\ndef )",
                         "render_ticker_input")
         assert "value=st.session_state[ticker_key]" in draw, (
-            "the box must be seeded from this scope's ticker key directly; a .get() "
-            "fallback here is what let the stale BTC-USD value through"
+            "the box must be seeded from the ticker key directly; a .get() "
+            "fallback here is what let a stale default value through"
         )
 
     def test_a_widget_reset_clears_nothing_here(self):
@@ -1278,102 +1384,83 @@ class TestAppWiring:
             "the reset pops the un-namespaced key, so the brush and applied-span "
             "are never actually cleared on a ticker switch"
         )
-        # The list must be selected by scope rather than hard-coded, or the two tabs
-        # would clear each other's state.
-        assert 'stale = PRICE_STALE_KEYS if scope == "price" else FORECAST_STALE_KEYS' \
-            in body, (
-            "the reset must pick its stale-key list by scope; a single hard-coded list "
-            "re-couples the two tabs on every ticker switch"
+        # There is one scope now, so there is one list: every piece of state
+        # describes the one archive, and a switch clears all of it.
+        assert "stale = STALE_KEYS" in body, (
+            "the reset must pop the one STALE_KEYS list; the per-scope lists "
+            "belonged to the two-ticker era"
+        )
+        assert "PRICE_STALE_KEYS" not in body and "FORECAST_STALE_KEYS" not in body, (
+            "the per-scope stale-key lists are dead code and must not be selected"
         )
 
     def test_switching_ticker_clears_query_state(self):
         """Bar indices and cached matches describe the *previous* archive.  Carrying
         them across silently re-runs a query the user never asked for."""
         src = app_source()
-        reset = re.search(r"def reset_query_state\(.*?\n(?=\ndef )", src, re.S)
+        reset = re.search(r"def reset_query_state\(.*\n(?=\ndef )", src, re.S)
         assert reset, "reset_query_state not found -- a ticker switch must clear state"
         body = reset.group(0)
-        # The key list moved to module constants, so the body iterates a tuple.  Both
-        # keys must still be reachable from it.
-        for name in ("PRICE_STALE_KEYS", "FORECAST_STALE_KEYS"):
-            assert name in body, (
-                "%s must be selectable by a switch -- one scope must not clear the "
-                "other's state" % name
-            )
+        # One scope, one list: STALE_KEYS is the documented contract for
+        # "state tied to the previous ticker".
+        assert "STALE_KEYS" in body, (
+            "the reset must pop STALE_KEYS -- the one list of state tied to "
+            "the previous ticker"
+        )
         for stale in ("run_signature", "run_output"):
             assert stale in src, (
-                "%s must be cleared on a Price ticker switch; it has left the "
-                "per-scope key list entirely" % stale
+                "%s must be cleared on a ticker switch; it has left the "
+                "stale-key list entirely" % stale
             )
         assert '"run_signature", "run_output"' in src, (
-            "the legacy keys belong to the Price scope, which owns the shared run"
+            "the legacy run keys belong in STALE_KEYS"
         )
 
-    def test_a_forecast_switch_leaves_the_price_tab_alone(self):
-        """The independence invariant: the two tabs must not disturb each other.
+    def test_a_ticker_switch_clears_every_tabs_state(self):
+        """One ticker, one archive: a switch clears every tab's state.
 
-        Asserted on the per-scope key lists rather than on the reset body, because the
-        lists *are* the contract -- ``PRICE_STALE_KEYS`` and ``FORECAST_STALE_KEYS`` are
-        disjoint, so a Forecast switch cannot evict the Price query or run, and a Price
-        switch cannot evict the Forecast result.
-
-        A shared list would reintroduce exactly the coupling the per-tab tickers exist
-        to remove: change the Forecast ticker and the Price query would vanish.
+        There is no second scope to protect any more.  Every bar index,
+        brush, applied span and cached run describes a position in the one
+        archive, so ``STALE_KEYS`` names them all and the reset pops the
+        whole list.  The ticker key itself must never be in the list --
+        clearing it would un-seed the scope.
         """
         src = app_source()
-        price = re.search(r"PRICE_STALE_KEYS: Tuple\[str, \.\.\.\] = \((.*?)\)",
+        stale = re.search(r"STALE_KEYS: Tuple\[str, \.\.\.\] = \((.*?)\)",
                           src, re.S)
-        forecast = re.search(r"FORECAST_STALE_KEYS: Tuple\[str, \.\.\.\] = \((.*?)\)",
-                             src, re.S)
-        assert price and forecast, "both per-scope stale-key lists must be declared"
-
-        price_keys = set(re.findall(r'"([^"]+)"', price.group(1))) | {
-            n for n in re.findall(r"\b([A-Z_]+_KEY)\b", price.group(1))
+        assert stale, "STALE_KEYS must be declared"
+        keys = set(re.findall(r'"([^"]+)"', stale.group(1))) | {
+            n for n in re.findall(r"\b([A-Z_]+_KEY)\b", stale.group(1))
         }
-        forecast_keys = set(re.findall(r'"([^"]+)"', forecast.group(1))) | {
-            n for n in re.findall(r"\b([A-Z_]+_KEY)\b", forecast.group(1))
-        }
-        overlap = {k for k in price_keys & forecast_keys
-                   if not k.endswith("_TICKER_KEY")}
-        assert not overlap, (
-            "the two scopes clear overlapping state, so switching one ticker's tab "
-            "discards the other's: %r" % sorted(overlap)
+        assert "TICKER_KEY" not in keys, (
+            "the ticker key must not be in STALE_KEYS: clearing it would "
+            "un-seed the scope"
         )
-        # And the ticker keys specifically must never be in either list -- a reset
-        # that cleared its own scope's ticker would break the latch.
-        for key in ("PRICE_TICKER_KEY", "FORECAST_TICKER_KEY"):
-            assert key not in src.split(key + " =")[0], (
-                "%s must not appear in a stale-key list: clearing it would un-seed "
-                "the scope and let the two tabs re-couple" % key
+        # The per-scope lists are dead code from the two-ticker era.
+        for dead in ("PRICE_STALE_KEYS", "FORECAST_STALE_KEYS"):
+            assert not re.search(r"^%s:" % dead, src, re.M), (
+                "%s is dead code and must not be redeclared" % dead
             )
 
-    def test_only_a_price_switch_rekeys_the_tab_bar(self):
-        """A Forecast ticker change must not move the reader off the Forecast tab.
+    def test_a_ticker_switch_rekeys_the_tab_bar(self):
+        """Loading a ticker lands the reader on the landing tab.
 
-        The tab bar is stateless unless ``on_change`` is passed, so it is re-keyed by
-        bumping a generation -- which is what makes ``default`` apply and lands the
-        reader on Price.  That is right for a Price fetch and wrong for a Forecast
-        one: a reader who switched the Forecast ticker while reading that tab would be
-        yanked off it to look at a tape they did not ask about.
-
-        So the bump is scoped to Price.  Unscoped, it silently defeats the whole
-        point of giving the Forecast tab its own input.
+        The tab bar is stateless unless ``on_change`` is passed, so it is
+        re-keyed by bumping a generation -- which is what makes ``default``
+        apply.  There is one ticker now, so every switch re-keys: the bump
+        is unguarded, because there is no second scope whose switch should
+        leave the reader where they were.
         """
-        reset = re.search(r"def reset_query_state\(.*?\n(?=\ndef )", app_source(),
+        reset = re.search(r"def reset_query_state\(.*\n(?=\ndef )", app_source(),
                           re.S)
         assert reset, "reset_query_state not found"
         body = reset.group(0)
-        guard = re.search(
-            r'if scope == "price":\s*\n\s*st\.session_state\[TABS_GENERATION_KEY\]',
-            body)
-        assert guard, (
-            "the tab-bar re-key must be guarded on the Price scope; an unscoped bump "
-            "yanks the reader off the Forecast tab whenever its ticker changes"
+        assert 'if scope == "price":' not in body, (
+            "the generation bump must not be guarded on a scope; there is one "
+            "ticker and every switch re-keys the bar"
         )
-        # The guard must actually wrap the bump, not merely sit near it.
-        assert body.index('if scope == "price":') < body.index(
-            "st.session_state[TABS_GENERATION_KEY]"), (
-            "the generation bump must be inside the Price-only guard"
+        assert "st.session_state[TABS_GENERATION_KEY]" in body, (
+            "the reset must bump the tab-bar generation"
         )
 
     def test_the_forecast_path_is_told_which_ticker_it_is_charting(self):
@@ -1408,101 +1495,51 @@ class TestAppWiring:
             "the brush chart must be handed this tab's symbol"
         )
 
-    def test_the_forecast_tab_is_gated_on_its_own_pipeline(self):
-        """A broken or thin Forecast ticker must not take the Price tabs down.
+    def test_the_forecast_tabs_use_the_one_pipeline(self):
+        """Projection and Forecast chart the same archive as Price.
 
-        Three distinct gates, and each is a real failure the others do not catch:
-
-        * ``forecast_pipe is None`` -- the Forecast archive failed to load.  The tab
-          says so and every other tab renders normally.
-        * ``not forecast_pipe.ready`` -- too few bars to form a window.  Reported
-          against **the Forecast ticker**, since a thin Forecast archive says nothing
-          about the Price one.
-        * the normal path -- hands over ``forecast_pipe``, never ``pipe``.
-
-        Reading ``pipe.ready`` anywhere on this path would switch off a tab whose
-        archive is perfectly good, telling a reader with a usable AAPL forecast ticker
-        that forecasting is disabled.
-
-        The second gate is the one this change had to add.  That branch is entered
-        because the *Price* archive is too thin, which says nothing about Forecast's --
-        so the gate has to read Forecast's own readiness or the tab is disabled for a
-        reason that does not apply to it.
+        There is one ticker and one pipeline.  The old forecast scope built
+        its pipeline from the *price* symbol while labelling it with the
+        forecast symbol -- half-wired dead code -- so it was removed: both
+        tabs now receive ``pipe`` and ``symbol``, and a thin archive disables
+        them together rather than one tab charting another ticker's bars
+        under this one's name.
         """
-        main_body = app_text(r"def main\(.*?\n(?=\ndef |\Z)", "main()")
-        forecast_block = app_block(r"with tab_projection:(.*?)\n    with tab_",
-                                   "Projection tab body")
-        assert "forecast_pipe is None" in forecast_block, (
-            "a failed Forecast load must degrade to a message, not a traceback"
+        main_body = app_text(r"def main\(.*\n(?=\ndef |\Z)", "main()")
+        assert "forecast_pipe" not in main_body and "forecast_symbol" not in main_body, (
+            "the forecast scope is dead code and must not be referenced"
         )
-        assert "render_forecast_tab(\n                    forecast_pipe, forecast_symbol," \
-            in forecast_block, (
-            "the Projection tab must render from its OWN pipeline and symbol; handing "
-            "it the Price pair silently charts the wrong ticker"
+        assert "render_forecast_tab(\n            pipe, symbol," in main_body, (
+            "the Projection tab must render from the one pipeline and symbol"
         )
-        # ...and inside its own resolution scope, or a daily Projection tab would be
-        # drawn with the Price tab's intraday horizons and window lengths.
-        assert "with timeframe_scope(forecast_tf.key):" in forecast_block, (
-            "the Projection tab may hold a different resolution from Price; it must be "
-            "rendered inside that scope or its horizons and captions describe the "
-            "wrong archive"
+        assert "render_window_tab(\n            pipe, symbol," in main_body, (
+            "the Forecast tab must render from the one pipeline and symbol"
         )
         assert "Could not build the pipeline for {}" in main_body, (
-            "a Price pipeline failure must still report against the Price symbol"
+            "a pipeline failure must still report against the symbol"
         )
-        assert "Could not build the Forecast pipeline for {}" in main_body, (
-            "a Forecast failure must be reported separately and must not return"
-        )
-        # The not-ready branch, which is reached *because* Price is too thin.  Sliced on the
-        # Forecast tab's own block rather than the whole branch, and forwards from the
-        # ``with`` line -- the gate is *inside* that block, so slicing backwards to the
-        # branch header would stop before it and pass vacuously.
-        src_all = app_source()
-        block_at = src_all.index('with tabs[TAB_ORDER.index("Projection")]:')
-        block_end = src_all.index('with tabs[TAB_ORDER.index("Backtest")]:', block_at)
-        forecast_gate = src_all[block_at:block_end]
-        assert "elif not forecast_pipe.ready:" in forecast_gate, (
-            "the not-ready branch must gate the Projection tab on the Forecast "
-            "pipeline's readiness; inheriting pipe.ready disables a tab whose own "
-            "archive is fine"
+        assert "Could not build the Forecast pipeline for {}" not in main_body, (
+            "there is no second pipeline to fail separately"
         )
 
-    def test_a_price_fetch_cannot_reach_into_the_forecast_tab(self):
-        """The independence invariant, in the direction that is easiest to break.
+    def test_a_ticker_switch_resets_every_tab(self):
+        """One ticker: a switch resets the whole page's state.
 
-        A reader sets Forecast to AAPL, brushes a window and runs a search, then goes
-        back and re-fetches Price.  Every one of those Forecast artefacts must survive,
-        because each of them is a claim about *AAPL's* bars and the Price fetch says
-        nothing about them.
-
-        Verified against the live app before it was written down.  Price on BTC-USD,
-        Forecast switched to AAPL, a brushed window plus a completed run, then Price
-        re-fetched on MSFT:
-
-            step 1  price=BTC-USD  forecast=AAPL   applied span (1000, 1240)
-            step 2  price=MSFT    forecast=AAPL   applied span (1000, 1240)
-
-        The two things that could each break that are pinned separately: the per-scope
-        key lists (``test_a_forecast_switch_leaves_the_price_tab_alone``) and the
-        tab-bar guard (``test_only_a_price_switch_rekeys_the_tab_bar``).  This asserts
-        the wiring that ties them together -- that a Price reset reaches only the Price
-        list.
+        Every tab's brush, applied span and cached run describes a position
+        in the one archive, so a switch clears them all through the one
+        ``STALE_KEYS`` list and writes the new symbol under the one durable
+        key.  There is no second scope whose state a switch must spare.
         """
-        body = app_block(r"def reset_query_state\(.*?\n(?=\ndef )",
+        body = app_block(r"def reset_query_state\(.*\n(?=\ndef )",
                          "reset_query_state")
-        # The stale list is chosen by scope, so a Price switch can only ever pop Price
-        # keys.  Asserted as an exact expression: a near-miss such as a reversed
-        # ternary passes every other assertion in this file while swapping the tabs.
-        assert ('ticker_key = PRICE_TICKER_KEY if scope == "price" '
-                'else FORECAST_TICKER_KEY') in body
-        assert ('stale = PRICE_STALE_KEYS if scope == "price" '
-                'else FORECAST_STALE_KEYS') in body
-        # And the ticker itself is written last, from the scope's own key -- so the
-        # other scope's instrument is never touched on either path.
-        assert "st.session_state[ticker_key] = symbol" in body
-        assert 'st.session_state["active_ticker' not in body, (
-            "the ticker must be written through the scoped key; a literal key name "
-            "here would make one scope overwrite the other's instrument"
+        assert "stale = STALE_KEYS" in body, (
+            "the reset must pop the one STALE_KEYS list"
+        )
+        assert "st.session_state[TICKER_KEY] = symbol" in body, (
+            "the ticker must be written under the one durable key"
+        )
+        assert "PRICE_TICKER_KEY" not in body and "FORECAST_TICKER_KEY" not in body, (
+            "the per-scope ticker keys are dead code and must not be selected"
         )
 
     def test_a_ticker_load_lands_the_reader_on_the_price_tab(self):
@@ -1518,19 +1555,19 @@ class TestAppWiring:
         src = app_source()
         # Count call sites, not raw text: the explanatory comment above the main
         # ``st.tabs`` also contains the literal ``key=tabs_key()``.
-        sites = re.findall(r"st\.tabs\(list\(TAB_ORDER\),\s*default=DEFAULT_TAB,\s*"
+        sites = re.findall(r"st\.tabs\(list\(TAB_ORDER\),\s*default=get_default_tab\(\),\s*"
                            r"key=tabs_key\(\)\)", src)
-        assert len(sites) == 2, (
-            "both st.tabs sites must pass key=tabs_key(); without a key the bar is "
-            "stateless and a ticker switch cannot return the reader to Price "
-            "(found %d of 2)" % len(sites)
+        assert len(sites) == 1, (
+            "the ready-path st.tabs site must pass key=tabs_key(); without a key "
+            "the bar is stateless and a ticker switch cannot return the reader "
+            "to the landing tab (found %d)" % len(sites)
         )
 
     def test_the_tab_key_advances_on_reset_and_is_per_session(self):
         """The generation must be bumped (not popped) and kept in session state.
 
         A pop would restore generation 0, which the browser may still be holding, so
-        the reset would silently do nothing.  A module global would be shared across
+        the reset would quietly do nothing.  A module global would be shared across
         browser sessions, so one visitor's fetch would yank another's tab bar.
         """
         src = app_source()
@@ -1627,7 +1664,7 @@ class TestAppWiring:
         A module-level dict is the obvious implementation and it is **silently broken
         under Streamlit**: the script is re-executed in a fresh namespace on every
         interaction, so the dict is re-created empty every time and the "cache" never
-        hits.  The visible consequences are not a slow page, they are a wrong one --
+        hit.  The visible consequences are not a slow page, they are a wrong one --
         every rerun re-downloads the live archive, which grows by a bar or two between
         requests, so the trailing view's right edge moves and the Price tab's top chart
         creeps even though its window is correctly pinned.

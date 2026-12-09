@@ -366,7 +366,7 @@ def load_app_functions(names, namespace=None) -> dict:
     wanted = set(names)
     found = set()
     for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
             exec(compile(ast.Module(body=[node], type_ignores=[]), APP, "exec"), ns)
             found.add(node.name)
 

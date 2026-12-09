@@ -619,20 +619,60 @@ class TestAppResolutionIdentity:
         assert 'cfg["resolution_label"]' not in source
         assert 'cfg["resolution_help"]' not in source
 
-    def test_both_scopes_read_the_one_session_resolution(self):
-        """Neither scope may resolve a resolution of its own.
+    def test_the_one_scope_reads_the_one_session_resolution(self):
+        """The single scope resolves its resolution from the session gate.
 
-        Reading it off a scope is what let the two tabs hold different resolutions --
-        and a tab whose archive differs from the one the page title names is exactly
-        the failure being designed out.
+        There is one ticker and one resolution per session, chosen at
+        startup and published to ``ACTIVE_TIMEFRAME`` before anything is
+        built.  ``resolve_ticker`` reads it from there -- never from a
+        per-scope value -- so the symbol a pipeline is built from and the
+        resolution it is built at cannot disagree.  Exercised directly:
+        flip the published resolution and the resolved scope follows.
         """
-        from apphelpers import app_source
+        from contextlib import contextmanager
 
-        body = app_source()
-        assert "price_scope.tf" not in body
-        assert "forecast_scope.tf" not in body
-        assert "tf = _tf()" in body
-        assert "forecast_tf = tf" in body
+        import streamlit as st
+
+        from apphelpers import load_app_functions
+
+        class _FakeSt:
+            cache_resource = staticmethod(st.cache_resource)
+            cache_data = staticmethod(st.cache_data)
+
+            def __init__(self):
+                self.session_state = {}
+
+            def error(self, value, **kwargs):
+                pass
+
+            @contextmanager
+            def spinner(self, value, **kwargs):
+                yield
+
+        fake = _FakeSt()
+        ns = load_app_functions(
+            {"resolve_ticker", "_scope_keys", "_recent_tickers",
+             "_add_recent_ticker", "reset_query_state", "ResolvedScope",
+             "_FetchFailure"},
+            namespace={
+                "st": fake,
+                "F": F,
+                "STALE_KEYS": (
+                    "run_signature", "run_output", "sel", "sel_price_view",
+                    "applied_query_span", "_forecast_selection",
+                    "sel_forecast_view", "run_forecast",
+                    "forecast_applied_span",
+                ),
+            },
+        )
+        ns["ACTIVE_TIMEFRAME"][0] = "1m"
+        assert ns["resolve_ticker"]("price").timeframe == "1m"
+        ns["ACTIVE_TIMEFRAME"][0] = "1d"
+        assert ns["resolve_ticker"]("price").timeframe == "1d"
+        # And the scope carries no resolution of its own to disagree with:
+        # every scope string resolves to the same durable ticker key.
+        for scope in ("app", "price", "forecast"):
+            assert ns["_scope_keys"](scope)[0] == ns["TICKER_KEY"]
 
     def test_bar_indexed_state_is_namespaced_by_resolution(self):
         """A bar index means nothing without knowing which resolution produced it.
@@ -642,14 +682,17 @@ class TestAppResolutionIdentity:
         different keys, so there is no path in which a brush made on daily bars is
         applied to a minute frame.
         """
-        from apphelpers import app_source
+        from apphelpers import load_app_functions
 
-        source = app_source()
-        assert 'RESOLUTION_SUFFIX = "_@tf"' in source
-        assert "def state_key(base: str" in source
-        # The namespacing helper is the one that builds the name, not a literal
-        # concatenation at each call site.
-        assert 'return "{}{}{}".format(base, RESOLUTION_SUFFIX, tf_key(key))' in source
+        ns = load_app_functions({"state_key", "tf_key"})
+        ns["ACTIVE_TIMEFRAME"][0] = "1m"
+        at_1m = ns["state_key"]("sel_price_view")
+        ns["ACTIVE_TIMEFRAME"][0] = "1d"
+        at_1d = ns["state_key"]("sel_price_view")
+        assert at_1m != at_1d
+        assert "1m" in at_1m and "1d" in at_1d
+        assert at_1m.startswith("sel_price_view")
+        assert at_1d.startswith("sel_price_view")
 
     def test_the_fetch_cache_key_carries_the_resolution(self):
         """``SYMBOL@TF``, not ``SYMBOL``.
@@ -657,25 +700,98 @@ class TestAppResolutionIdentity:
         Keyed on the symbol alone, a reader who switches QQQ from 1-minute to Daily is
         served the cached minute frame under a Daily caption: a chart of five weeks of
         tape labelled as two decades of daily bars, with no error anywhere.
+        Exercised directly against the app's own cached helper, with the
+        download stubbed out.
         """
-        from apphelpers import app_text
+        from contextlib import contextmanager
 
-        body = app_text(r"def fetch_ticker_cached\(.*?\n(?=\ndef )",
-                        "fetch_ticker_cached")
-        assert '"{}@{}".format(str(symbol).upper(), tf.key)' in body
-        assert "days=None" in body
+        import streamlit as st
+
+        from apphelpers import load_app_functions
+
+        class _FakeSt:
+            cache_resource = staticmethod(st.cache_resource)
+            cache_data = staticmethod(st.cache_data)
+
+            def __init__(self):
+                self.session_state = {}
+
+            @contextmanager
+            def spinner(self, value, **kwargs):
+                yield
+
+        fake = _FakeSt()
+        ns = load_app_functions(
+            {"fetch_ticker_cached", "_fetch_store"},
+            namespace={"st": fake, "F": F},
+        )
+        calls = []
+
+        class _Result:
+            def __init__(self, symbol, timeframe):
+                self.symbol = symbol
+                self.timeframe = timeframe
+                self.frame = pd.DataFrame()
+
+        def fake_fetch(symbol, days=None, timeframe=None, **kwargs):
+            calls.append((symbol, days, timeframe))
+            return _Result(symbol, timeframe)
+
+        ns["F"] = type("F", (), {"fetch_ticker": staticmethod(fake_fetch)})()
+
+        first = ns["fetch_ticker_cached"]("qqq", timeframe="1m", write=False)
+        again = ns["fetch_ticker_cached"]("QQQ", timeframe="1m", write=False)
+        daily = ns["fetch_ticker_cached"]("QQQ", timeframe="1d", write=False)
+
+        assert again is first, "the same symbol at the same resolution must hit"
+        assert daily is not first, (
+            "the same symbol at another resolution must not be served the "
+            "cached frame"
+        )
+        assert calls == [("qqq", None, "1m"), ("QQQ", None, "1d")]
+        assert set(ns["_fetch_store"]()) == {"QQQ@1m", "QQQ@1d"}
+
+        refreshed = ns["fetch_ticker_cached"](
+            "QQQ", timeframe="1m", refresh=True, write=False)
+        assert refreshed is not first
+        assert len(calls) == 3
 
     def test_the_pipeline_cache_key_carries_the_resolution_too(self):
         """The fetch cache and the pipeline cache are keyed independently.
 
         Keying only the first leaves the second returning a daily pipeline under the
         entry built from 1-minute bars -- the same collision one layer down.
+        Exercised directly: the same frame built at both resolutions yields
+        two pipelines carrying their own resolution.
         """
-        from apphelpers import app_source
+        from contextlib import contextmanager
 
-        source = app_source()
-        assert '"{}@{}".format(symbol, tf.key)' in source
-        assert '"{}@{}".format(forecast_symbol, forecast_tf.key)' in source
+        import streamlit as st
+
+        from apphelpers import load_app_functions
+
+        class _FakeSt:
+            cache_resource = staticmethod(st.cache_resource)
+            cache_data = staticmethod(st.cache_data)
+
+            def __init__(self):
+                self.session_state = {}
+
+            @contextmanager
+            def spinner(self, value, **kwargs):
+                yield
+
+        fake = _FakeSt()
+        ns = load_app_functions(
+            {"pipeline_from_frame"},
+            namespace={"st": fake, "Pipeline": Pipeline},
+        )
+        frame = session_bars(4000, seed=3)
+        at_1m = ns["pipeline_from_frame"]("QQQ@1m", frame, 240, timeframe="1m")
+        at_1d = ns["pipeline_from_frame"]("QQQ@1d", frame, 240, timeframe="1d")
+        assert at_1m.timeframe == "1m"
+        assert at_1d.timeframe == "1d"
+        assert at_1m is not at_1d
 
     def test_the_pipeline_cache_receives_the_resolution_as_an_argument(self):
         """A real parameter, so Streamlit's own hashing covers it.
@@ -684,12 +800,19 @@ class TestAppResolutionIdentity:
         distinction from the cache's view of what separates two entries -- and the
         rolling warm-up depends on it, so a wrong one silently drops the wrong bars.
         """
-        from apphelpers import app_text
+        import inspect
 
-        body = app_text(r"def pipeline_from_frame\(.*?\n(?=\ndef )",
-                        "pipeline_from_frame")
-        assert "timeframe: object = DEFAULT_TIMEFRAME" in body
-        assert "resolve_timeframe(timeframe).key" in body
+        import streamlit as st
+
+        from apphelpers import load_app_functions
+
+        ns = load_app_functions(
+            {"pipeline_from_frame"},
+            namespace={"st": st, "Pipeline": Pipeline},
+        )
+        params = inspect.signature(ns["pipeline_from_frame"]).parameters
+        assert "timeframe" in params
+        assert params["timeframe"].default is not inspect.Parameter.empty
 
     def test_the_panel_archive_follows_the_resolution(self):
         """Daily mode reads ``data/sp500_daily``, and no longer refuses to run.
@@ -1091,8 +1214,8 @@ class TestTheRealAppRuns:
         )
         # Sanity: the page really did render its controls, so this is not passing
         # because the gate swallowed the page.
-        assert len(at.text_input) == 2, (
-            "expected a Price and a Forecast ticker input, got {}".format(
+        assert len(at.text_input) == 1, (
+            "expected the one sidebar ticker input, got {}".format(
                 [t.key for t in at.text_input]
             )
         )

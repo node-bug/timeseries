@@ -326,10 +326,18 @@ class TestMarkovWiring:
         it and silently drop the Forecast tab's live brush selection.  Appending is the
         one insertion that leaves every existing chart's id alone, so the tab is pinned
         last rather than merely near the end.
+
+        **"Pattern WF" is now last, appended after "Markov".**  Appending a new tab
+        at the end is the same free insertion this test exists to protect, so
+        "Markov is last" became "Markov sits after every chart that preceded it,
+        with only the appended Pattern WF after it" -- the invariant (nothing was
+        inserted before Markov) is unchanged, and Pattern WF's own test pins it
+        last.
         """
         order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
         names = re.findall(r'"([^"]+)"', order)
-        assert names[-1] == "Markov", names
+        assert names[-1] == "Pattern WF", names
+        assert names.index("Markov") == names.index("Pattern WF") - 1, names
         assert names.index("Markov") > names.index("Backtest"), names
 
     def test_the_pinned_forecast_ordering_is_undisturbed(self):

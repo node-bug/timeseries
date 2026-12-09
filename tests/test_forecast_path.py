@@ -495,23 +495,35 @@ def path(pipe):
     )
 
 
+#: The daily chart's own sizes, read from the registry rather than the active
+#: (1-minute) resolution: ``HISTORY``/``PROJECTION`` above are the 1-minute
+#: calibration (240/240), and a 240-bar window over 252 daily bars cannot even
+#: build a pipeline (it needs ``length + 100`` bars). The daily fixture must use
+#: the daily calibration (60/20) and say so via ``timeframe="1d"``.
+from timeseries.timeframes import get_timeframe as _get_tf  # noqa: E402
+
+DAILY_HISTORY = _get_tf("1d").forecast_history_bars
+DAILY_PROJECTION = _get_tf("1d").forecast_projection_bars
+
+
 @pytest.fixture(scope="module")
 def daily_pipe():
-    """A real pipeline over daily bars, at the app's own history length."""
-    return Pipeline.from_frame(daily_bars(252, seed=20260930), length=HISTORY)
+    """A real pipeline over daily bars, at the daily history length."""
+    return Pipeline.from_frame(
+        daily_bars(252, seed=20260930), length=DAILY_HISTORY, timeframe="1d")
 
 
 @pytest.fixture(scope="module")
 def daily_path(daily_pipe):
-    """A genuine path: the archive's last ``HISTORY`` bars matched against itself."""
-    start = daily_pipe.n_bars - HISTORY
+    """A genuine path: the archive's last ``DAILY_HISTORY`` bars matched against itself."""
+    start = daily_pipe.n_bars - DAILY_HISTORY
     query = daily_pipe.query_span(start, daily_pipe.n_bars, label="latest")
     result = daily_pipe.match(query, k=MATCHES, amplitude_weight=1.0)
     assert result.matches, "fixture must yield matches"
     return forecast_paths(
         daily_pipe.close,
         np.array([m.start for m in result.matches], dtype=np.int64),
-        HISTORY, PROJECTION,
+        DAILY_HISTORY, DAILY_PROJECTION,
         distances=np.array([m.distance for m in result.matches], dtype=float),
     )
 
@@ -576,9 +588,10 @@ def test_projected_ticks_are_clock_times_on_minute_data(pipe, path):
     fig = build_forecast_path_figure(pipe, path)
     tickvals = list(fig.layout.xaxis.tickvals)
     labels = list(fig.layout.xaxis.ticktext)
-    # History ticks carry full timestamps; projection ticks are bare clock times.
-    # The last history tick is the last one whose label contains a date.
-    anchor = max(int(v) for v, t in zip(tickvals, labels) if "2026-" in str(t))
+    # History ticks carry full timestamps ("February 2, 2026 17:00"); projection
+    # ticks are bare clock times. The last history tick is the last one whose
+    # label carries a year.
+    anchor = max(int(v) for v, t in zip(tickvals, labels) if ", 2026" in str(t))
     projected = [(int(v), t) for v, t in zip(tickvals, labels) if v > anchor]
     assert projected, "projection must carry its own tick labels"
     # Every projected tick is a clock time HH:MM.
@@ -758,27 +771,21 @@ def test_the_forecast_tab_is_a_fixed_reference_and_the_window_tab_is_the_rest():
 
 
 def test_the_forecast_ticker_input_is_drawn_on_exactly_one_tab_body():
-    """``ticker_input_forecast`` may be registered once per pass, and only once.
+    """There is no forecast ticker input: the ticker is unified.
 
-    ``st.tabs`` renders every body on every pass, so a second draw on any other tab
-    raises ``StreamlitDuplicateElementKey`` and takes down the **whole page**.  This
-    shipped once already -- the not-ready stub drew the input and then called the tab
-    renderer, which drew its own -- and every source-level test guarding this invariant
-    stayed green through it, because each asserted that one *stub* contained an input.
-
-    Counting drawers across bodies is the assertion that could have caught it.  It is
-    a source-level guard against the *shape* of the bug; ``TestTheRealAppRuns`` in
-    ``test_daily.py`` is the one that actually executes the pass and would see the
-    raise.
+    The Forecast tab used to carry its own input (``ticker_input_forecast``),
+    drawn on the ready path and again in the not-ready stub.  Commit
+    ``2df02f078`` unified the page on one sidebar ticker, and the forecast
+    scope was removed rather than left half-wired -- it resolved a symbol the
+    pipeline was never built from.  So no ``render_scope_ticker("forecast")``
+    call site may exist anywhere in ``app.py``; the one input is the sidebar's.
 
     **Counted over the whole-file AST, not per sliced body.**  Slicing each
-    ``with tab_`` block and grepping it is wrong in both directions: the Price and
-    Matches bodies each *explain* this rule in a comment quoting
-    ``render_scope_ticker("forecast"`` verbatim (so a grep reports three drawers),
-    and the last body's slice runs past the end of ``main()`` into module level (so it
-    stops parsing).  Walking ``app.py``'s own AST once answers the question directly
-    -- one ``render_scope_ticker("forecast", ...)`` call site in the file, full stop --
-    and comments and docstrings cannot appear in it at all.
+    ``with tab_`` block and grepping it is wrong in both directions: comments
+    quote ``render_scope_ticker("forecast"`` verbatim, and the last body's
+    slice runs past the end of ``main()`` into module level.  Walking
+    ``app.py``'s own AST once answers the question directly, and comments and
+    docstrings cannot appear in it at all.
     """
     tree = ast.parse(app_source())
     call_sites = []
@@ -789,22 +796,10 @@ def test_the_forecast_ticker_input_is_drawn_on_exactly_one_tab_body():
             call_sites.append((node.lineno, node.args[0].value))
 
     forecast_sites = [at for at, scope in call_sites if scope == "forecast"]
-    assert len(forecast_sites) == 2, (
-        "expected exactly two render_scope_ticker(\"forecast\", ...) call sites in "
-        "app.py -- the ready path and the not-ready stub, on mutually exclusive "
-        "branches -- found %r at lines %r" % (len(forecast_sites), forecast_sites)
+    assert forecast_sites == [], (
+        "the forecast scope is dead code and must not be drawn; found "
+        "render_scope_ticker(\"forecast\") at lines %r" % (forecast_sites,)
     )
-
-    # ...and both must be *inside* ``main()``, since a third draw anywhere else would
-    # register the key on some other pass and collide with these.
-    main_node = next(n for n in tree.body
-                     if isinstance(n, ast.FunctionDef) and n.name == "main")
-    for lineno in forecast_sites:
-        assert any(lineno in range(stmt.lineno, stmt.end_lineno + 1)
-                   for stmt in ast.walk(main_node)), (
-            "the forecast input is drawn at line %d, outside main(); every draw must "
-            "be inside the one pass" % lineno
-        )
 
 
 def test_the_projection_horizon_is_drawn_once_and_shared_by_both_tabs():
@@ -1622,8 +1617,12 @@ def test_the_brushed_chart_draws_the_selected_window_not_the_tail(pipe):
 
     assert (min(hist_x), max(hist_x)) == (start, stop - 1)
     assert len(hist_x) == stop - start
-    # The seam sits at the window's end, not at n - 0.5.
-    assert max(hist_x) + 1 == min(proj_x) == stop
+    # The seam sits at the window's end, not at n - 0.5. Offset 0 of the
+    # projection *is* the anchor bar -- the window's last bar -- so the two
+    # halves share it rather than sitting a bar apart (the same contract
+    # ``test_history_and_projection_share_the_anchor_bar`` pins for the
+    # unbrushed chart).
+    assert max(hist_x) == min(proj_x) == stop - 1
     assert min(proj_x) != pipe.n_bars
     # Still one unit on both sides of the join.
     assert float(fig.data[0].y[-1]) == pytest.approx(0.0, abs=1e-9)
