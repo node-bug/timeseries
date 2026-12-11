@@ -49,6 +49,7 @@ OPEN_EST = pd.Timestamp("2026-01-05 14:30:00", tz="UTC")  # 09:30 EST
 
 _NS = load_app_functions({
     "stamp_label", "stamp_span", "stamp_zone", "stamp_zone_name", "stamp_column",
+    "axis_tick_labels", "_proj_axis_ticktext",
     "build_price_figure", "build_forecast_path_figure", "build_progression_figure",
     "_closest_match_path", "_closest_distance_label",
 }, namespace={"go": go, "px": __import__("plotly.express", fromlist=["px"])})
@@ -69,6 +70,8 @@ build_price_figure = _NS["build_price_figure"]
 build_forecast_path_figure = _NS["build_forecast_path_figure"]
 build_progression_figure = _NS["build_progression_figure"]
 stamp_labels = _NS["stamp_labels"]
+axis_tick_labels = _NS["axis_tick_labels"]
+_proj_axis_ticktext = _NS["_proj_axis_ticktext"]
 
 
 @contextmanager
@@ -248,6 +251,24 @@ class TestPriceChartAxis:
         """The daily fix must not have cost the intraday axis its times."""
         assert all(":" in t for t in _labels(intraday_fig)), _labels(intraday_fig)
 
+    def test_intraday_ticks_are_clock_only_except_first_and_date_changes(self, intraday_fig):
+        """The compact rule: time only, date on the first tick and on a change.
+
+        The 200-bar view sits inside one session, so only the first tick
+        carries the date; every later tick is a bare ``HH:MM`` naming the bar
+        it sits on.
+        """
+        pipe = Pipeline.from_frame(session_bars(3000, seed=7), length=240)
+        vals = [int(v) for v in intraday_fig.layout.xaxis.tickvals]
+        labels = _labels(intraday_fig)
+        assert len(vals) == len(labels)
+        for i, (val, text) in enumerate(zip(vals, labels)):
+            ts = pd.Timestamp(pipe.bars["timestamp"].iloc[val])
+            if i == 0:
+                assert text == ts.strftime("%B %-d, %Y %H:%M"), text
+            else:
+                assert text == ts.strftime("%H:%M"), text
+
     def test_the_labels_sit_on_the_bars_they_name(self, daily_fig):
         """``tickvals`` and ``ticktext`` must stay index-aligned after the change.
 
@@ -293,6 +314,110 @@ class TestForecastPathAxis:
         assert all(":" not in t for t in projected), projected
         # The projected side is measured in days on daily, not minutes.
         assert all(t.endswith("day") or t.endswith("days") for t in projected), projected
+
+
+class TestCompactAxisTicks:
+    """Every timestamp axis: clock time only, date on the first tick and on a change.
+
+    The rule lives in :func:`axis_tick_labels` (history) and
+    :func:`_proj_axis_ticktext` (projection); these tests pin it at the helper
+    and on each chart that labels an axis, so a chart that goes back to
+    printing the full stamp on every tick fails here rather than on screen.
+    """
+
+    def test_helper_prints_date_only_on_first_and_change(self):
+        stamps = pd.to_datetime([
+            "2026-09-03 13:30", "2026-09-03 13:35", "2026-09-03 19:59",
+            "2026-09-04 13:30", "2026-09-04 13:35",
+        ], utc=True)
+        with resolution("1m"):
+            labels = axis_tick_labels(stamps, key="1m")
+        assert labels == [
+            "September 3, 2026 13:30", "13:35", "19:59",
+            "September 4, 2026 13:30", "13:35",
+        ], labels
+
+    def test_helper_daily_is_unchanged(self):
+        stamps = pd.to_datetime(["2026-09-03 13:30", "2026-09-04 13:30"], utc=True)
+        with resolution("1d"):
+            assert axis_tick_labels(stamps, key="1d") == [
+                "September 3, 2026", "September 4, 2026"]
+
+    def test_projection_ticks_print_date_when_the_day_changes(self):
+        """A projection crossing midnight must not read as going backwards.
+
+        Bare clock times after a ``23:55`` would print ``00:05`` -- earlier
+        than the bar before it.  The first tick on the new date carries the
+        full stamp instead.
+        """
+        anchor = pd.Timestamp("2026-09-03 23:50", tz="UTC")
+        with resolution("1m"):
+            labels = _proj_axis_ticktext(anchor, [5, 10, 15, 20], key="1m")
+        assert labels == [
+            "23:55", "September 4, 2026 00:00", "00:05", "00:10"], labels
+
+    def test_price_axis_spanning_sessions_dates_each_new_day(self):
+        """A multi-session view dates the first tick of each new session."""
+        pipe = Pipeline.from_frame(session_bars(3000, seed=7), length=240)
+        with resolution("1m"):
+            fig = build_price_figure(pipe, pipe.n_bars - 800, pipe.n_bars)
+        vals = [int(v) for v in fig.layout.xaxis.tickvals]
+        labels = _labels(fig)
+        assert len(vals) == len(labels)
+        prev_day = None
+        for val, text in zip(vals, labels):
+            ts = pd.Timestamp(pipe.bars["timestamp"].iloc[val])
+            if ts.date() != prev_day:
+                assert text == ts.strftime("%B %-d, %Y %H:%M"), (val, text)
+                prev_day = ts.date()
+            else:
+                assert text == ts.strftime("%H:%M"), (val, text)
+
+    def test_forecast_path_history_axis_is_compact(self):
+        """The Scan/Live/Projection/Forecast chart: history ticks follow the rule."""
+        from timeseries.forecast import forecast_paths
+
+        pipe = Pipeline.from_frame(session_bars(3000, seed=7), length=240)
+        path = forecast_paths(pipe.close, np.array([10, 40], dtype=np.int64),
+                              window_length=240, horizon=20)
+        assert path is not None, "fixture produced no forecast path"
+        with resolution("1m"):
+            fig = build_forecast_path_figure(pipe, path)
+        vals = [int(v) for v in fig.layout.xaxis.tickvals]
+        labels = _labels(fig)
+        anchor = pipe.n_bars - 1
+        history = [(v, t) for v, t in zip(vals, labels) if v <= anchor]
+        assert history, labels
+        prev_day = None
+        for val, text in history:
+            ts = pd.Timestamp(pipe.bars["timestamp"].iloc[val])
+            if ts.date() != prev_day:
+                assert text == ts.strftime("%B %-d, %Y %H:%M"), (val, text)
+                prev_day = ts.date()
+            else:
+                assert text == ts.strftime("%H:%M"), (val, text)
+
+    def test_progression_history_axis_is_compact(self):
+        from timeseries.progression import default_lengths, progression_paths
+
+        pipe = Pipeline.from_frame(session_bars(3000, seed=7), length=240)
+        lengths = default_lengths(pipe.n_bars, step=50)
+        sweep = progression_paths(pipe, lengths=lengths, horizon=20, k=10)
+        with resolution("1m"):
+            fig = build_progression_figure(pipe, sweep, history_bars=500)
+        vals = [int(v) for v in fig.layout.xaxis.tickvals]
+        labels = _labels(fig)
+        anchor = pipe.n_bars - 1
+        history = [(v, t) for v, t in zip(vals, labels) if v <= anchor]
+        assert history, labels
+        prev_day = None
+        for val, text in history:
+            ts = pd.Timestamp(pipe.bars["timestamp"].iloc[val])
+            if ts.date() != prev_day:
+                assert text == ts.strftime("%B %-d, %Y %H:%M"), (val, text)
+                prev_day = ts.date()
+            else:
+                assert text == ts.strftime("%H:%M"), (val, text)
 
 
 class TestHoverShowsStampNotIndex:

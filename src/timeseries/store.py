@@ -29,12 +29,21 @@ not installed and is not a dependency of this package.
 
 The manifest
 ------------
-``<root>/manifest.csv`` holds one row per (ticker, session): the bar count, the
+``<root>/manifest.parquet`` holds one row per (ticker, session): the bar count, the
 session's opening/closing timestamps, the content fingerprint, and the revision
 count.  It is a *cache* of what the partitions already contain, not the source of
 truth: :func:`scan_partitions` reads the tree directly, and :func:`verify_manifest`
 compares the two.  A manifest that has drifted from the filesystem is reported, not
 trusted, because a store that silently believes a stale index is worse than no index.
+
+Parquet rather than CSV because the daily manifest is one row per *bar* (4.2M
+rows): as CSV it reached 553 MB, every flush rewrote it whole (~5s), and the
+sidebar's bar total re-parsed it on every rerun.  Typed columns (timestamps as
+timestamps, not strings) compress it to ~100 MB and let a single-column read
+cost milliseconds.  Archives written before the switch carry ``manifest.csv``;
+:func:`read_manifest` reads either, preferring Parquet, and the next flush
+writes Parquet and removes the CSV, so an old archive migrates on its first
+write after the upgrade rather than needing a rebuild.
 
 The symbol registry
 -------------------
@@ -72,6 +81,7 @@ import hashlib
 import io
 import logging
 import os
+import time as _time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import date, datetime, time
@@ -81,6 +91,8 @@ from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
+import pyarrow.compute as _pc
+import pyarrow.parquet as _pq
 
 from .timeframes import DEFAULT_TIMEFRAME, resolve_timeframe
 
@@ -92,14 +104,19 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "CONSTITUENTS_NAME",
+    "MANIFEST_NAME",
+    "MANIFEST_CSV_NAME",
     "OHLCV",
     "PanelStore",
     "TickerBar",
     "SP500_URL",
     "UNKNOWN_SECTOR",
     "fetch_sp500_constituents",
+    "cohort_symbols",
     "constituents_path",
+    "manifest_path",
     "read_constituents",
+    "read_manifest",
     "read_sectors",
     "register_symbols",
     "yahoo_symbol",
@@ -115,11 +132,62 @@ __all__ = [
     "MERGE_POLICY",
 ]
 
+#: Name of the manifest index beside the archive root.  Parquet since the
+#: manifest outgrew CSV (see the module docstring); the CSV name is retained
+#: only so archives written before the switch remain readable.
+MANIFEST_NAME = "manifest.parquet"
+MANIFEST_CSV_NAME = "manifest.csv"
+
+#: The manifest's columns, in write order.  Fixed rather than derived from the
+#: incoming rows so a partial or hand-edited index still merges into a known
+#: shape, and so the Parquet schema is stable across writers.
+_MANIFEST_COLUMNS = (
+    "ticker", "session", "bars", "fingerprint", "observed_fingerprint",
+    "first_bar", "last_bar", "n_revisions",
+)
+
 #: The bar columns this package reads and writes, in write order.  Volume is
 #: deliberately absent: it is not a matching feature (:data:`timeseries.features.
 #: FEATURE_COLUMNS`), and on some instruments Yahoo fills 70%+ of minute bars with a
 #: zero, which made a volume check report noise rather than corruption.
 OHLCV = ("open", "high", "low", "close")
+
+#: Every column a stored partition may carry, in write order.  ``volume`` is
+#: *preserved when present* (the minute downloader fetches it and older
+#: partitions hold it) but never required and never fingerprinted -- see
+#: :func:`fingerprint`.  Keeping it in the write list, rather than dropping
+#: it at the store boundary, is what stops a re-write of an old partition
+#: from silently discarding a column its neighbours still carry.
+STORED_COLUMNS = ("timestamp", *OHLCV, "volume", "ticker", "session")
+
+#: Parquet write options for every partition this package writes.  Pinned
+#: rather than left to pandas/pyarrow defaults, which have drifted across
+#: versions (timestamp unit ``ms`` vs ``us``, dictionary encoding on/off) and
+#: left the archive holding seven distinct schemas for one layout.  zstd
+#: compresses the daily files ~2.5x smaller than the snappy default at
+#: level 3; statistics are kept because ``session``/``timestamp`` pruning is
+#: how a whole-archive read stays cheap.
+PARQUET_WRITE_KWARGS = {
+    "compression": "zstd",
+    "compression_level": 3,
+    "use_dictionary": True,
+    "write_statistics": True,
+}
+
+
+def _write_partition(frame: pd.DataFrame, path: str) -> None:
+    """Write one partition with the archive's pinned Parquet options.
+
+    ``timestamp`` is normalised to millisecond resolution first: pandas
+    infers ``us`` or ``ns`` from the incoming frame, and the same bars
+    fetched twice then land in files with different schemas -- which breaks
+    schema-equality checks and doubles the metadata a reader must reconcile.
+    """
+    out = frame.copy()
+    if "timestamp" in out.columns:
+        out["timestamp"] = pd.to_datetime(
+            out["timestamp"], utc=True, errors="coerce").dt.as_unit("ms")
+    out.to_parquet(path, index=False, **PARQUET_WRITE_KWARGS)
 
 #: How :meth:`PanelStore.write` treats a re-fetch whose fingerprint differs.
 #:
@@ -364,11 +432,15 @@ def fingerprint_per_session(frame: pd.DataFrame, sessions) -> dict:
             end += 1
         buf = io.StringIO()
         if stamp_list is not None:
-            buf.write("timestamp"); buf.write("\x1f")
-            buf.write("\n".join(stamp_list[pos:end])); buf.write("\x1e")
+            buf.write("timestamp")
+            buf.write("\x1f")
+            buf.write("\n".join(stamp_list[pos:end]))
+            buf.write("\x1e")
         for c in cols:
-            buf.write(c); buf.write("\x1f")
-            buf.write("\n".join(col_list[c][pos:end])); buf.write("\x1e")
+            buf.write(c)
+            buf.write("\x1f")
+            buf.write("\n".join(col_list[c][pos:end]))
+            buf.write("\x1e")
         out[str(day)] = hashlib.blake2b(
             buf.getvalue().encode("utf-8"), digest_size=16).hexdigest()
         pos = end
@@ -567,7 +639,7 @@ def fetch_sp500_constituents(*, url: str = SP500_URL) -> pd.DataFrame:
     that silently ages.  The failure mode is a layout change, which surfaces as a
     missing column and an explicit error rather than an empty download.
     """
-    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; timeseries/0.2)"})
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; timeseries/0.2)"})  # noqa: S310 - fixed https URL from the module
     html = urlopen(req, timeout=30).read()  # noqa: S310 - fixed https URL from the module
     tables = pd.read_html(io.BytesIO(html))
     if not tables:
@@ -659,6 +731,59 @@ def read_constituents(path: str) -> pd.DataFrame:
         if col not in out.columns:
             out[col] = ""
     return out[list(_CONSTITUENT_COLUMNS)]
+
+
+def cohort_symbols(root: str, constituents: Optional[Iterable[str]] = None) -> list[str]:
+    """Every symbol a default sync of the archive at ``root`` must keep current.
+
+    The cohort is a **union**, because each source alone loses a different
+    population:
+
+    * the **registry** (``constituents.csv``) -- every symbol ever fetched and
+      registered, constituents and extras alike.  This is what keeps a
+      non-constituent extra (``BTC-USD``, ``QQQ``, ``CL=F``) in the sync after
+      the run that added it: the registry is cumulative, so the extra stays
+      listed even though no constituent scrape will ever name it again;
+    * the **partitions on disk** -- a symbol whose bars were written but whose
+      registry row was lost (an interrupted run, a hand-copied archive) is
+      still held, and still has to be kept current;
+    * ``constituents``, when given -- the fresh index scrape.  A name newly
+      added to the S&P 500 joins the cohort on the run that discovers it,
+      rather than waiting for a second run to notice it is held.
+
+    All three are normalised through :func:`yahoo_symbol`, so the two spellings
+    of a class share (``BRK.B`` in the registry's ``symbol`` column, ``BRK-B``
+    on disk and in Yahoo's mouth) collapse to one cohort member instead of
+    counting Berkshire twice -- once current, once permanently "behind".
+
+    Returns Yahoo spellings, sorted.  Never raises: a missing registry or a
+    missing root simply contributes nothing, so a first build is exactly the
+    constituents it was handed.
+    """
+    wanted: set[str] = set()
+
+    def _add(raw: object) -> None:
+        text = str(raw).strip() if raw is not None else ""
+        if not text or text.lower() in _NOT_A_SYMBOL:
+            return
+        wanted.add(yahoo_symbol(text))
+
+    if constituents is not None:
+        for raw in constituents:
+            _add(raw)
+    try:
+        registry = read_constituents(constituents_path(root))
+    except Exception:  # noqa: BLE001 - a bad registry costs labels, not the cohort
+        logger.warning("cohort registry unreadable: %s", root, exc_info=True)
+        registry = pd.DataFrame(columns=list(_CONSTITUENT_COLUMNS))
+    if len(registry):
+        for raw in registry["yahoo_symbol"]:
+            _add(raw)
+    if os.path.isdir(root):
+        for entry in os.listdir(root):
+            if entry.startswith("ticker=") and os.path.isdir(os.path.join(root, entry)):
+                _add(entry.split("=", 1)[1])
+    return sorted(wanted)
 
 
 def read_sectors(path: str) -> dict[str, str]:
@@ -839,6 +964,21 @@ def _iter_partition_files(root: str) -> Iterable[tuple[str, Optional[str], str]]
     layout had to be taught twice, and teaching it once would have been enough:
     a reader that missed the flat file would report an archive as empty while the
     other reported it as full.
+
+    **Both layouts are yielded when a ticker holds both.**  The walker used to
+    ``continue`` past the ``date=`` directories once a flat ``bars.parquet``
+    existed, on the assumption that a ticker lives in exactly one layout.  That
+    assumption is false in the archives this code actually reads: a daily fetch
+    written through the app landed 1-minute partitions inside ``sp500_daily``
+    for 246 tickers, and a daily-resolution fetch wrote a flat file beside
+    AAPL's 58 minute partitions in ``sp500_panel``.  The ``continue`` made the
+    nested partitions invisible to every reader -- ``load`` returned AAPL's
+    165 flat-file bars and none of its ~22,000 partitioned ones, and
+    ``verify_manifest`` reported the archive consistent because the walker and
+    the manifest agreed to ignore the same files.  Yielding both, and letting
+    :func:`scan_partitions` de-duplicate on ``(ticker, timestamp)``, keeps the
+    overlap visible and harmless instead of silently discarding most of a
+    ticker's history.
     """
     if not os.path.isdir(root):
         return
@@ -852,13 +992,98 @@ def _iter_partition_files(root: str) -> Iterable[tuple[str, Optional[str], str]]
         flat = os.path.join(tpath, "bars.parquet")
         if os.path.isfile(flat):
             yield sym, None, flat
-            continue
         for ddir in sorted(os.listdir(tpath)):
             if not ddir.startswith("date="):
                 continue
             path = os.path.join(tpath, ddir, "bars.parquet")
             if os.path.isfile(path):
                 yield sym, ddir.split("=", 1)[1], path
+
+
+def _flat_sessions(path: str) -> Optional[list[str]]:
+    """The distinct ``session`` values in a whole-ticker file, or ``None``.
+
+    ``None`` means "no usable session column" -- the file is unreadable, or it
+    has no ``session`` column at all -- and callers decide what that costs
+    (``verify_manifest`` counts it under a sentinel so a corrupt archive cannot
+    present as intact; ``session_map`` simply holds no known sessions for it).
+
+    **PyArrow, not pandas.**  The previous shape read the column into a pandas
+    frame and iterated ``df["session"].dropna().unique()`` in Python.  On the
+    daily archive that is 4.2M iterations over Arrow-backed strings -- measured
+    at ~10s of the ~11s ``session_map`` took, and ~34s inside
+    ``verify_manifest``'s ~48s profiled run.  ``pc.unique`` deduplicates in
+    Arrow and ``to_pylist`` materialises only the distinct values (~8k per
+    ticker), which measured 1.8s for the same archive.  The values are the
+    same set either way; only the iteration is gone.
+    """
+    try:
+        table = _pq.ParquetFile(path).read(columns=["session"])
+    except Exception:  # noqa: BLE001 - reported by the caller, not hidden here
+        return None
+    if "session" not in table.column_names:
+        return None
+    # ``pc.unique`` returns values in sorted order, so the result is already
+    # the ascending session list callers sort into -- no second sort needed.
+    values = _pc.unique(table.column("session")).to_pylist()
+    return [str(v) for v in values if v is not None and str(v) != ""]
+
+
+def _flat_newest_session(path: str) -> Optional[str]:
+    """The newest ``session`` value in a whole-ticker file, or ``None``.
+
+    ``pc.max`` over the ``session`` column, so the cost is one column scan in
+    Arrow rather than materialising every distinct value the way
+    :func:`_flat_sessions` does -- measured at ~0.3s for the whole daily
+    archive against ``session_map``'s ~1.9s.  That gap is what lets a caller
+    ask "is this archive current?" on a hot path (the Scan tab, before it
+    scores) without paying for the full per-ticker session lists.
+    """
+    try:
+        table = _pq.ParquetFile(path).read(columns=["session"])
+    except Exception:  # noqa: BLE001 - reported by the caller, not hidden here
+        return None
+    if "session" not in table.column_names:
+        return None
+    value = _pc.max(table.column("session")).as_py()
+    if value is None or str(value) == "":
+        return None
+    return str(value)
+
+
+def _newest_timestamp(path: str) -> Optional[pd.Timestamp]:
+    """The newest ``timestamp`` value in one partition file, or ``None``.
+
+    ``pc.max`` over the ``timestamp`` column -- one column scan in Arrow,
+    measured at ~1ms per file.  ``None`` means unreadable or no usable
+    ``timestamp`` column; callers decide what that costs.
+    """
+    try:
+        table = _pq.ParquetFile(path).read(columns=["timestamp"])
+    except Exception:  # noqa: BLE001 - reported by the caller, not hidden here
+        return None
+    if "timestamp" not in table.column_names:
+        return None
+    value = _pc.max(table.column("timestamp")).as_py()
+    if value is None:
+        return None
+    ts = pd.Timestamp(value)
+    return ts if pd.notna(ts) else None
+
+
+def _parquet_rows(path: str) -> Optional[int]:
+    """Row count from the Parquet footer, or ``None`` if unreadable.
+
+    Counting rows by reading the whole file (the previous ``_stored_rows``)
+    decoded every bar to learn a number the footer already states.  The footer
+    is authoritative for exactly this question -- it is written by the same
+    writer that wrote the pages -- so the count is identical, at the cost of
+    one metadata read instead of a full decode.
+    """
+    try:
+        return int(_pq.ParquetFile(path).metadata.num_rows)
+    except Exception:  # noqa: BLE001 - an unreadable partition is handled by its caller
+        return None
 
 
 def scan_partitions(root: str, *, tickers: Optional[Sequence[str]] = None,
@@ -947,8 +1172,106 @@ def scan_partitions(root: str, *, tickers: Optional[Sequence[str]] = None,
         out["ticker"] = pd.NA
     if "session" not in out.columns:
         out["session"] = out["ticker"].map(lambda s: pd.NaT)
-    out = out.loc[out["timestamp"].notna()].sort_values(["ticker", "timestamp"])
+    # One dtype for the session key.  A flat file written by an older writer
+    # carries ``session`` as Timestamps while partitions carry ``YYYY-MM-DD``
+    # strings; concatenated, the column holds both, and every downstream
+    # comparison (``session >= "2026-09-01"``, ``.min()``, grouping) then
+    # raises or silently splits one day into two keys.  Normalise to the
+    # string form the writers store.
+    out["session"] = pd.to_datetime(
+        out["session"], utc=True, errors="coerce").dt.strftime("%Y-%m-%d")
+    out = out.loc[out["timestamp"].notna()]
+    # A ticker holding both layouts (see ``_iter_partition_files``) contributes
+    # the same bar twice -- once from the flat file, once from its ``date=``
+    # partition.  De-duplicate on the bar's identity so the overlap is read
+    # once; ``keep="last"`` lets the later-yielded partition win, matching the
+    # merge rule the writers use.
+    out = out.drop_duplicates(subset=["ticker", "timestamp"], keep="last")
+    out = out.sort_values(["ticker", "timestamp"])
     return out.reset_index(drop=True)
+
+
+def manifest_path(root: str) -> str:
+    """Where the manifest for the archive at ``root`` lives (Parquet)."""
+    return os.path.join(os.path.abspath(root), MANIFEST_NAME)
+
+
+def _manifest_csv_path(root: str) -> str:
+    """The pre-Parquet manifest location, read for back-compat only."""
+    return os.path.join(os.path.abspath(root), MANIFEST_CSV_NAME)
+
+
+def read_manifest(root: str, *, columns: Optional[Sequence[str]] = None) -> Optional[pd.DataFrame]:
+    """The manifest at ``root``, or ``None`` when the archive holds none.
+
+    Prefers ``manifest.parquet`` and falls back to a legacy ``manifest.csv``,
+    so an archive built before the switch stays readable without a rebuild.
+    ``columns`` projects to a subset -- the sidebar's bar total needs only
+    ``bars``, and reading one column of a 4.2M-row Parquet file is the whole
+    point of the format.
+
+    Timestamps come back as timestamps from Parquet and as strings from the
+    CSV fallback; callers that compare them should coerce, as
+    :func:`verify_manifest` does by only ever comparing ``(ticker, session)``.
+    """
+    parquet = manifest_path(root)
+    if os.path.isfile(parquet):
+        try:
+            return pd.read_parquet(parquet, columns=list(columns) if columns else None)
+        except Exception:  # noqa: BLE001 - a bad index degrades to "no index"
+            logger.warning("manifest unreadable: %s", parquet, exc_info=True)
+            return None
+    csv_path = _manifest_csv_path(root)
+    if os.path.isfile(csv_path):
+        try:
+            return pd.read_csv(csv_path, dtype={"ticker": str},
+                               usecols=list(columns) if columns else None,
+                               engine="pyarrow")
+        except Exception:  # noqa: BLE001 - a bad index degrades to "no index"
+            logger.warning("legacy manifest unreadable: %s", csv_path, exc_info=True)
+            return None
+    return None
+
+
+def _coerce_manifest(frame: pd.DataFrame) -> pd.DataFrame:
+    """One canonical shape for a manifest frame, whichever file it came from.
+
+    Every column present (missing ones filled), ``ticker`` upper-cased,
+    ``session`` a plain ``YYYY-MM-DD`` string, ``first_bar``/``last_bar``
+    tz-aware timestamps, counts integral.  The writers produce this shape
+    already; the coercion exists for the CSV fallback and for hand-edited
+    indexes, where a missing ticker would otherwise become a float ``NaN``
+    and poison the set algebra in :func:`verify_manifest`.
+    """
+    out = frame.copy()
+    for col in _MANIFEST_COLUMNS:
+        if col not in out.columns:
+            out[col] = pd.NA
+    out = out[list(_MANIFEST_COLUMNS)]
+    out["ticker"] = out["ticker"].fillna("").astype(str).str.upper()
+    # Fast path: a Parquet-written manifest already stores ``session`` as
+    # ``YYYY-MM-DD`` strings, and round-tripping 4.2M of them through
+    # ``to_datetime``/``strftime`` costs ~2.2s of every flush.  Only values
+    # that are not already in that shape take the parse path, so a legacy
+    # CSV or hand-edited index still normalises exactly as before.
+    sess = out["session"]
+    if sess.dtype.kind in "mM":
+        out["session"] = pd.to_datetime(
+            sess, utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    else:
+        sess_str = sess.fillna("").astype(str)
+        if sess_str.str.fullmatch(r"\d{4}-\d{2}-\d{2}", na=False).all():
+            out["session"] = sess_str
+        else:
+            out["session"] = pd.to_datetime(
+                sess, utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    for col in ("first_bar", "last_bar"):
+        out[col] = pd.to_datetime(out[col], utc=True, errors="coerce")
+    for col in ("bars", "n_revisions"):
+        out[col] = pd.to_numeric(out[col], errors="coerce").fillna(0).astype("int64")
+    for col in ("fingerprint", "observed_fingerprint"):
+        out[col] = out[col].fillna("").astype(str)
+    return out
 
 
 def verify_manifest(root: str) -> dict:
@@ -958,7 +1281,6 @@ def verify_manifest(root: str) -> dict:
     a disagreement is reported rather than resolved.  A store that trusts a stale
     index will report sessions it no longer has and skip sessions it does.
     """
-    mpath = os.path.join(root, "manifest.csv")
     # The same walker the readers use, so "what is on disk" means one thing here too.
     # A whole-ticker file contributes **one entry per stored session**, because that is
     # what the manifest records for daily -- counting files instead would report a
@@ -969,36 +1291,56 @@ def verify_manifest(root: str) -> dict:
         if day is not None:
             actual.add((sym, day))
             continue
-        try:
-            df = pd.read_parquet(path)
-        except Exception:  # noqa: BLE001 - reported below via the missing entry
-            logger.warning("unreadable partition in manifest check: %s", path,
-                           exc_info=True)
-            continue
-        if "session" not in df.columns:
-            # A whole-ticker file with no session column cannot be indexed, and
-            # **silently skipping it would make a corrupt archive look intact** --
-            # which is the one thing a consistency check exists to prevent.  Counted
-            # under a sentinel so it shows up as "on disk but not in the manifest".
+        # Only the session column is needed to build the on-disk set, and
+        # ``_flat_sessions`` deduplicates it in Arrow: iterating 4.2M
+        # Arrow-backed strings in Python cost ~34s of this check's ~48s
+        # profiled run on the daily archive, against ~2s for the Arrow path.
+        days = _flat_sessions(path)
+        if days is None:
+            # No usable session column.  A file that opens but has none is
+            # counted under a sentinel so it shows up as "on disk but not in
+            # the manifest" -- **silently skipping it would make a corrupt
+            # archive look intact**, which is the one thing a consistency
+            # check exists to prevent.  A file that cannot be opened at all
+            # is logged and skipped, as before: there is nothing to index.
+            if _parquet_rows(path) is None:
+                logger.warning("unreadable partition in manifest check: %s", path,
+                               exc_info=True)
+                continue
             actual.add((sym, "<no session column>"))
             continue
-        for one in df["session"].astype(str).unique():
-            actual.add((sym, str(one)))
+        actual.update((sym, one) for one in days)
 
-    if not os.path.isfile(mpath):
+    man = read_manifest(root, columns=["ticker", "session"])
+    if man is None:
         return {"n_partitions": len(actual), "n_manifest": 0,
                 "missing_from_manifest": sorted(actual), "missing_from_disk": [],
                 "consistent": not actual}
 
-    man = pd.read_csv(mpath, dtype={"ticker": str})
-    man["ticker"] = man["ticker"].str.upper()
     # Coerce both sides to plain strings before the set algebra: a manifest row
     # with a missing ticker/session (a garbled or truncated index) otherwise
     # puts a float NaN into ``recorded``, and ``sorted(recorded - actual)``
     # then raises TypeError comparing float with str -- the consistency check
     # crashing on exactly the inconsistency it exists to report.
-    recorded = set(zip(man["ticker"].fillna("").astype(str),
-                       man["session"].fillna("").astype(str)))
+    #
+    # Only the two key columns are needed here, so they are normalised
+    # directly rather than through ``_coerce_manifest`` (which also parses
+    # timestamps and counts over all 4.2M rows).  ``session`` values that are
+    # not already ``YYYY-MM-DD`` strings -- a legacy CSV index -- still take
+    # the parse path, exactly as ``_coerce_manifest`` would normalise them.
+    tickers = man["ticker"].fillna("").astype(str).str.upper()
+    sess = man["session"]
+    if sess.dtype.kind in "mM":
+        sessions = pd.to_datetime(
+            sess, utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    else:
+        sess_str = sess.fillna("").astype(str)
+        if sess_str.str.fullmatch(r"\d{4}-\d{2}-\d{2}", na=False).all():
+            sessions = sess_str
+        else:
+            sessions = pd.to_datetime(
+                sess, utc=True, errors="coerce").dt.strftime("%Y-%m-%d").fillna("")
+    recorded = set(zip(tickers.tolist(), sessions.tolist()))
     return {
         "n_partitions": len(actual),
         "n_manifest": len(recorded),
@@ -1046,9 +1388,9 @@ class PanelStore:
 
     def __init__(self, root: str) -> None:
         self.root = os.path.abspath(root)
-        self.manifest_path = os.path.join(self.root, "manifest.csv")
-        # Read lazily; see ``_manifest_or_none``.  Eagerly parsing a ~570MB CSV
-        # on every app start was measured at ~6s of dead time.
+        self.manifest_path = manifest_path(self.root)
+        # Read lazily; see ``_manifest_or_none``.  Eagerly parsing the manifest
+        # on every app start was measured at ~6s of dead time when it was CSV.
         self._manifest: Optional[pd.DataFrame] = None
         self._manifest_read = False
         # Non-None only inside `batched_manifest`; see there for why.
@@ -1106,12 +1448,10 @@ class PanelStore:
 
     # -- manifest --------------------------------------------------------- #
     def _load_manifest(self) -> Optional[pd.DataFrame]:
-        if not os.path.isfile(self.manifest_path):
+        df = read_manifest(self.root)
+        if df is None:
             return None
-        df = pd.read_csv(self.manifest_path, dtype={"ticker": str})
-        if "ticker" in df.columns:
-            df["ticker"] = df["ticker"].str.upper()
-        return df
+        return _coerce_manifest(df)
 
     def _manifest_or_none(self) -> Optional[pd.DataFrame]:
         """The manifest, read **on first use** rather than in the constructor.
@@ -1137,67 +1477,164 @@ class PanelStore:
             self._manifest = self._load_manifest()
         return self._manifest
 
-    def _write_manifest(self, rows: Iterable[dict]) -> None:
+    def _write_manifest(self, rows: Iterable[dict], *, replace: bool = False) -> None:
         rows = list(rows)
-        if self._manifest_batch is not None:
+        if self._manifest_batch is not None and not replace:
             # Deferred: see `batched_manifest`.  The rows are still produced and
             # still describe the bars now on disk; only the *rewrite* is postponed.
+            # A replace (rebuild) is never deferred: it must land as the whole
+            # index, not as rows appended to a batch that later merges.
             self._manifest_batch.extend(rows)
             return
-        self._flush_manifest(rows)
+        self._flush_manifest(rows, replace=replace)
 
-    def _flush_manifest(self, rows: list[dict]) -> None:
-        os.makedirs(self.root, exist_ok=True)
-        new = pd.DataFrame(list(rows))
-        if self._manifest_or_none() is not None and len(self._manifest):
-            new = pd.concat([self._manifest_or_none(), new], ignore_index=True, sort=False)
-        if not len(new):
+    @contextmanager
+    def _manifest_lock(self):
+        """Exclusive advisory lock on ``<root>/.manifest.lock`` for one flush.
+
+        A flush is read-modify-write: read the manifest, merge new rows,
+        rewrite it whole.  Two writers racing it -- the sidebar sync
+        subprocess and an app fetch write, or a cron run overlapping either
+        -- each read the same starting index, and the second replace silently
+        drops the first writer's rows.  The bars survive (partitions are
+        written before the flush), but the index loses them until the next
+        rebuild, which is exactly the drift ``verify_manifest`` then reports
+        as corruption.
+
+        ``fcntl.flock`` is advisory and POSIX-only, which matches every
+        platform this archive is written on; where it is unavailable the
+        lock degrades to a no-op rather than failing the write.  The wait is
+        bounded: a flush holds the lock for seconds at most, so a waiter
+        that cannot get it in 30s is looking at a wedged holder, and
+        proceeding unlocked (with a warning) beats wedging the sync.
+        """
+        lock_path = os.path.join(self.root, ".manifest.lock")
+        handle = None
+        try:
+            import fcntl
+        except ImportError:  # pragma: no cover - non-POSIX fallback
+            yield
             return
-        # Last write for a (ticker, session) wins; `n_revisions` accumulates separately.
-        new = new.sort_values(["ticker", "session"])
-        dedup = new.drop_duplicates(subset=["ticker", "session"], keep="last")
-        counts = new.groupby(["ticker", "session"])["n_revisions"].sum().reset_index()
-        counts = counts.rename(columns={"n_revisions": "n_revisions_total"})
-        dedup = dedup.drop(columns=["n_revisions"], errors="ignore").merge(
-            counts, on=["ticker", "session"], how="left"
-        )
-        dedup = dedup.rename(columns={"n_revisions_total": "n_revisions"})
-        self._write_manifest_atomic(dedup)
-        self._manifest = dedup
+        try:
+            os.makedirs(self.root, exist_ok=True)
+            handle = open(lock_path, "a+")
+            deadline = _time.monotonic() + 30.0
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if _time.monotonic() >= deadline:
+                        logger.warning(
+                            "manifest lock busy after 30s; flushing unlocked: %s",
+                            self.root)
+                        break
+                    _time.sleep(0.05)
+            yield
+        except Exception:  # noqa: BLE001 - locking must never fail a write
+            logger.warning("manifest lock unavailable: %s", self.root, exc_info=True)
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    import fcntl as _fcntl
+
+                    _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
+                except Exception:  # noqa: BLE001 - best effort unlock
+                    pass
+                handle.close()
+
+    def _flush_manifest(self, rows: list[dict], *, replace: bool = False) -> None:
+        os.makedirs(self.root, exist_ok=True)
+        with self._manifest_lock():
+            # Re-read under the lock: another writer may have flushed since
+            # this store loaded its cached copy, and merging against the
+            # stale cache would drop their rows even with the lock held.
+            # ``replace`` (rebuild) skips the merge entirely: the rows *are*
+            # the index, so a phantom session the rebuild exists to drop
+            # cannot be resurrected by concatenating the stale file back in.
+            self._manifest = None
+            self._manifest_read = False
+            new = _coerce_manifest(pd.DataFrame(list(rows))) if rows else pd.DataFrame(
+                columns=list(_MANIFEST_COLUMNS))
+            current = None if replace else self._manifest_or_none()
+            if current is not None and len(current):
+                if len(new):
+                    # Upsert only the touched keys.  The previous merge sorted,
+                    # de-duplicated and group-by-summed the *whole* 4.2M-row
+                    # index to apply what is usually a few hundred new rows --
+                    # ~4s of every flush, paid once per sync.  Dropping the
+                    # touched (ticker, session) keys from the current index
+                    # and concatenating the new rows is the same result:
+                    # last write wins, and ``n_revisions`` for a touched key
+                    # is the new row's count plus the count it replaces
+                    # (revision rows carry 1, fresh rows 0).
+                    new = new.drop_duplicates(
+                        subset=["ticker", "session"], keep="last").copy()
+                    prior_counts = (
+                        current.loc[
+                            current["ticker"].isin(set(new["ticker"].unique()))
+                            & current["session"].isin(set(new["session"].unique())),
+                            ["ticker", "session", "n_revisions"],
+                        ]
+                        .rename(columns={"n_revisions": "_prior_revisions"})
+                    )
+                    if len(prior_counts):
+                        new = new.merge(
+                            prior_counts, on=["ticker", "session"], how="left")
+                        new["n_revisions"] = (
+                            new["n_revisions"].fillna(0)
+                            + new["_prior_revisions"].fillna(0)
+                        ).astype("int64")
+                        new = new.drop(columns=["_prior_revisions"])
+                    touched = set(zip(new["ticker"].astype(str),
+                                      new["session"].astype(str)))
+                    keep_mask = ~pd.Series(
+                        list(zip(current["ticker"].astype(str),
+                                 current["session"].astype(str)))
+                    ).isin(touched)
+                    new = pd.concat([current.loc[keep_mask.to_numpy()], new],
+                                    ignore_index=True, sort=False)
+                else:
+                    new = current
+            if not len(new):
+                return
+            new = _coerce_manifest(new)
+            self._write_manifest_atomic(new)
+            self._manifest = new
 
     def _write_manifest_atomic(self, frame: pd.DataFrame) -> None:
         """Write the manifest via a temp file and ``os.replace``.
 
-        ``DataFrame.to_csv`` opens the target for writing, which **truncates it
-        first**, so the manifest is briefly absent-or-short while the CSV is being
-        streamed out.  Observed while a build was running: a reader saw the row
-        count *fall* from 1,282,071 to 1,183,772 and reported a ticker on disk that
-        the manifest did not contain.
+        Writing in place truncates the live file for the whole write, so a
+        concurrent reader sees a short manifest that looks exactly like an
+        interrupted run.  Observed while a build was running: a reader saw the
+        row count *fall* from 1,282,071 to 1,183,772 and reported a ticker on
+        disk that the manifest did not contain.
 
-        That window is small but it is not hypothetical here, because on daily the
-        manifest is ~567MB and the write takes ~1.4s — long enough to lose a race
-        with anything that reads the archive concurrently, including the app.  And
-        the failure is nasty in kind, not just in timing: a truncated manifest
-        presents as "these sessions are on disk but unindexed", which looks exactly
-        like an interrupted run.
+        ``os.replace`` is atomic on POSIX, so a reader sees either the old file
+        or the new one, never a partial one.  The temp file is written in the
+        same directory so the replace stays on one filesystem, which is what
+        makes it atomic rather than a copy.
 
-        ``os.replace`` is atomic on POSIX, so a reader sees either the old file or
-        the new one, never a partial one.  The temp file is written in the same
-        directory so the replace stays on one filesystem, which is what makes it
-        atomic rather than a copy.
+        Parquet (zstd) rather than CSV: the daily manifest is 4.2M rows, and
+        typed timestamps compress it from 553 MB to ~100 MB.  A legacy
+        ``manifest.csv`` beside it is removed after a successful replace, so
+        an archive migrates on its first post-upgrade flush and the two never
+        disagree about which is current.
         """
         os.makedirs(self.root, exist_ok=True)
         tmp = "%s.tmp.%d" % (self.manifest_path, os.getpid())
         try:
-            # **To the temp file, then replace.**  Streaming into ``manifest_path``
-            # truncates the live manifest for the whole ~2.4s write, which is the
-            # very race this function exists to close -- and it never replaced
-            # anything, so ``tmp`` was created, named and then removed without ever
-            # being written to.  Both were silent: the docstring promised atomicity
-            # and a failing test asserted it, while the reader-visible window the
-            # docstring describes stayed wide open.
-            frame.to_csv(tmp, index=False)
+            _coerce_manifest(frame).to_parquet(
+                tmp, index=False, compression="zstd", compression_level=3)
             os.replace(tmp, self.manifest_path)
+            legacy = _manifest_csv_path(self.root)
+            if os.path.isfile(legacy):
+                try:
+                    os.remove(legacy)
+                except OSError:  # pragma: no cover - best effort cleanup
+                    pass
         finally:
             # A crash between write and replace leaves the temp file behind; it is
             # never the manifest, so removing it is always safe.  After a successful
@@ -1253,11 +1690,15 @@ class PanelStore:
             return None
 
     def _stored_rows(self, path: str) -> int:
-        try:
-            return int(len(pd.read_parquet(path)))
-        except Exception:  # noqa: BLE001 - an unreadable partition is handled by its caller
+        # Footer count, not a full decode: the previous shape read every bar
+        # to learn a number the Parquet metadata already states (see
+        # ``_parquet_rows``).  An unreadable partition still reports 0, as
+        # before -- its caller handles the absence.
+        rows = _parquet_rows(path)
+        if rows is None:
             logger.warning("stored row count unreadable: %s", path, exc_info=True)
             return 0
+        return rows
 
     @staticmethod
     def _session_settled(day: date, frame: pd.DataFrame, *,
@@ -1399,12 +1840,11 @@ class PanelStore:
             if day is not None:
                 out.add(day)
                 continue
-            try:
-                df = pd.read_parquet(path, columns=["session"])
-            except Exception:  # noqa: BLE001 - the session is simply not listed
+            days = _flat_sessions(path)
+            if days is None:
                 logger.warning("session index unreadable: %s", path, exc_info=True)
                 continue
-            out.update(str(v) for v in df["session"].dropna().unique())
+            out.update(days)
         return sorted(out)
 
     def session_map(self, *, tickers: Optional[Sequence[str]] = None) -> dict:
@@ -1438,13 +1878,76 @@ class PanelStore:
             if day is not None:
                 bucket.add(day)
                 continue
-            try:
-                df = pd.read_parquet(path, columns=["session"])
-            except Exception:  # noqa: BLE001 - an unreadable file holds no known session
+            days = _flat_sessions(path)
+            if days is None:  # an unreadable file holds no known session
                 logger.warning("session index unreadable: %s", path, exc_info=True)
                 continue
-            bucket.update(str(v) for v in df["session"].dropna().unique())
+            bucket.update(days)
         return {sym: sorted(days) for sym, days in out.items() if days}
+
+    def newest_sessions(self, *, tickers: Optional[Sequence[str]] = None) -> dict:
+        """``{ticker: newest session}`` -- the last entry of :meth:`session_map`.
+
+        The cheap half of that map, for callers that only need each ticker's
+        frontier: a partitioned ticker's newest ``date=`` directory, a flat
+        file's ``pc.max`` over its ``session`` column (see
+        :func:`_flat_newest_session`).  A ticker holding both layouts reports
+        the later of the two, matching :meth:`session_map`'s union.  A ticker
+        whose files are all unreadable is omitted -- and logged, so a corrupt
+        archive does not present as an empty one.
+        """
+        want = {str(t).upper() for t in tickers} if tickers else None
+        out: dict[str, str] = {}
+        for sym, day, path in _iter_partition_files(self.root):
+            if want is not None and sym not in want:
+                continue
+            if day is not None:
+                candidate = day
+            else:
+                candidate = _flat_newest_session(path)
+                if candidate is None:  # an unreadable file holds no known session
+                    logger.warning("session index unreadable: %s", path, exc_info=True)
+                    continue
+            if candidate > out.get(sym, ""):
+                out[sym] = candidate
+        return out
+
+    def newest_bars(self, *, tickers: Optional[Sequence[str]] = None) -> dict:
+        """``{ticker: newest bar timestamp}`` -- when each tape actually ends.
+
+        The timestamp counterpart of :meth:`newest_sessions`, for callers
+        that need *how current* a tape is rather than which session it
+        reached: a session date cannot distinguish a tape synced at the
+        open from one synced at the close, and intraday that distinction is
+        the whole question.  Only each ticker's **newest** partition is
+        read -- the latest ``date=`` directory for a partitioned ticker, the
+        flat file for a daily one -- and only its ``timestamp`` column
+        (``pc.max``, ~1ms per file), so the whole archive costs a fraction
+        of a second.  A ticker holding both layouts reports the later of
+        the two newest partitions.  A ticker whose newest partition is
+        unreadable is omitted -- and logged, so a corrupt archive does not
+        present as an empty one.
+        """
+        want = {str(t).upper() for t in tickers} if tickers else None
+        # First pass over the walker: keep only each ticker's newest
+        # partition per layout, so the timestamp reads below touch one file
+        # per ticker per layout instead of every partition it holds.
+        newest_partition: dict[tuple[str, bool], tuple[str, str]] = {}
+        for sym, day, path in _iter_partition_files(self.root):
+            if want is not None and sym not in want:
+                continue
+            key = (sym, day is None)
+            if key not in newest_partition or (day or "") > newest_partition[key][0]:
+                newest_partition[key] = (day or "", path)
+        out: dict[str, pd.Timestamp] = {}
+        for (sym, _flat), (_day, path) in newest_partition.items():
+            candidate = _newest_timestamp(path)
+            if candidate is None:
+                logger.warning("newest bar unreadable: %s", path, exc_info=True)
+                continue
+            if candidate > out.get(sym, pd.Timestamp.min.tz_localize("UTC")):
+                out[sym] = candidate
+        return out
 
     def rebuild_manifest(self) -> dict:
         """Regenerate the manifest from the partitions actually on disk.
@@ -1467,8 +1970,25 @@ class PanelStore:
         # per stored session** rather than one per file.  The manifest therefore keeps
         # its ``(ticker, session)`` meaning across both layouts, which is what lets
         # ``verify_manifest`` and ``coverage`` mean the same thing for either
-        # resolution -- and it is a CSV row, not a directory, so the per-bar cost that
+        # resolution -- and it is a row, not a directory, so the per-bar cost that
         # made the on-disk layout untenable does not apply here.
+        #
+        # A ticker holding both layouts contributes the same ``(ticker, session)``
+        # twice -- a 1-bar daily row and a ~390-bar intraday partition.  The
+        # manifest has one row per key, so one must win.  The flat (daily) row
+        # wins: it is yielded first, and the nested rows are appended only for
+        # sessions the flat file does not already cover.  That keeps a rebuild
+        # of the daily archive describing daily bars, which is what its
+        # existing manifest (and every fingerprint comparison against it)
+        # expects; the intraday partitions remain readable via ``load``.
+        flat_sessions: dict[str, set[str]] = {}
+        for sym, day, path in _iter_partition_files(self.root):
+            if day is None:
+                try:
+                    probe = pd.read_parquet(path, columns=["session"])
+                    flat_sessions[sym] = set(probe["session"].astype(str))
+                except Exception:  # noqa: BLE001 - reported in the main loop below
+                    flat_sessions[sym] = set()
         for sym, day, path in _iter_partition_files(self.root):
             try:
                 frame = pd.read_parquet(path)
@@ -1490,11 +2010,18 @@ class PanelStore:
                 # because it hashed 4.16M single-bar sessions one at a time).
                 rows.extend(self._daily_manifest_rows(sym, frame))
                 continue
+            if day in flat_sessions.get(sym, set()):
+                # The flat file already indexed this session (see above).
+                continue
             ts = pd.to_datetime(frame["timestamp"], utc=True, errors="coerce")
+            # One hash, used twice: the previous shape called ``fingerprint``
+            # separately for each field, hashing the same frame twice to
+            # produce two identical strings.
+            fp = fingerprint(frame)
             rows.append({
                 "ticker": sym, "session": day, "bars": len(frame),
-                "fingerprint": fingerprint(frame),
-                "observed_fingerprint": fingerprint(frame),
+                "fingerprint": fp,
+                "observed_fingerprint": fp,
                 "n_revisions": 0,
                 "first_bar": ts.min(), "last_bar": ts.max(),
             })
@@ -1504,14 +2031,15 @@ class PanelStore:
         # returns, so clearing ``_manifest`` alone is not enough: the lazy
         # loader would simply re-read the stale file from disk and merge it
         # back in, resurrecting phantom sessions the rebuild exists to drop.
-        # Marking the manifest as already-read (with no rows) is what makes
-        # the replace clean.
+        # ``replace=True`` makes the flush write exactly these rows.
         self._manifest = None
         self._manifest_read = True
         if rows:
-            self._write_manifest(rows)
-        elif os.path.isfile(self.manifest_path):
-            os.remove(self.manifest_path)
+            self._write_manifest(rows, replace=True)
+        else:
+            for stale in (self.manifest_path, _manifest_csv_path(self.root)):
+                if os.path.isfile(stale):
+                    os.remove(stale)
             self._manifest = None
         return {"rebuilt": len(rows), "dropped": dropped}
 
@@ -1585,6 +2113,31 @@ class PanelStore:
         # raise rather than filter, so every date-range read silently broke.
         frame["session"] = frame["session"].dt.strftime("%Y-%m-%d")
 
+        # **The frame must actually be at the stated resolution.**  The layout
+        # below is chosen by ``timeframe`` alone, so a caller that forgets it
+        # (the default is 1-minute) writes daily bars as 390-bar partitions or
+        # minute bars into the one-file-per-ticker daily layout -- silently,
+        # and in the daily archive's case invisibly until the walker was fixed
+        # (246 tickers held stray intraday partitions there).  Bars-per-session
+        # is unambiguous: daily is exactly 1, intraday is never 1 across a
+        # multi-session frame.  A gross mismatch is rejected rather than
+        # written into the wrong layout; a single-session intraday frame (one
+        # bar so far today) is allowed through, since it is indistinguishable
+        # from daily and the quality gate reports it as short either way.
+        per_session = frame.groupby("session").size()
+        if tf.bars_per_session == 1 and len(per_session) and int(per_session.max()) > 1:
+            out.fatal.append(
+                "frame holds up to %d bars in one session but timeframe=%r "
+                "expects 1; refusing to write minute bars into the daily layout"
+                % (int(per_session.max()), tf.key))
+            return out
+        if tf.bars_per_session > 1 and len(per_session) > 1 and int(per_session.max()) == 1:
+            out.fatal.append(
+                "frame holds 1 bar per session across %d sessions but "
+                "timeframe=%r expects ~%d; refusing to write daily bars into "
+                "the intraday layout" % (len(per_session), tf.key, tf.bars_per_session))
+            return out
+
         # **Daily is written one file per ticker**, not one per session, and it is
         # routed out of the loop below for a measured reason rather than for tidiness.
         # The loop is per ``(ticker, session)``: it computes a fingerprint per session,
@@ -1622,6 +2175,7 @@ class PanelStore:
                 continue
 
             grew = False
+            before_rows = 0
             if exists and prior != fp:
                 # A fingerprint can differ for two very different reasons, and the
                 # default policy must distinguish them.
@@ -1637,8 +2191,9 @@ class PanelStore:
                 #     answer is to flag it, not overwrite it.
                 if not self._session_settled(day, clean, timeframe=tf):
                     grew = True
+                    before_rows = self._stored_rows(path)
                     out.issues.append(
-                        f"{day_str}: session in progress, {self._stored_rows(path)} -> "
+                        f"{day_str}: session in progress, {before_rows} -> "
                         f"{len(clean)} bars; merged")
                 else:
                     if policy == "error":
@@ -1663,15 +2218,22 @@ class PanelStore:
                     out.sessions_revised += 1
 
             os.makedirs(os.path.dirname(path), exist_ok=True)
-            before = self._stored_rows(path) if exists else 0
+            # ``before_rows`` was already counted for the in-progress issue
+            # above; only the not-yet-counted paths need the footer read.
+            before = before_rows if grew else (self._stored_rows(path) if exists else 0)
             # A re-fetch is a *superset* of what is stored in practice (the exchange
             # only adds bars), so the union is taken and the new value wins any tie.
             # This never truncates: a fetch that starts later in the day would
             # otherwise delete the morning.
             final = self._merge_growth(path, clean) if exists else clean
-            keep = [c for c in final.columns
-                    if c in (*OHLCV, "timestamp", "ticker", "session")]
-            final[keep].sort_values("timestamp").to_parquet(path, index=False)
+            keep = [c for c in STORED_COLUMNS if c in final.columns]
+            _write_partition(final[keep].sort_values("timestamp"), path)
+            # The manifest fingerprint of what was just written.  When no
+            # merge happened ``final is clean`` and its hash is ``fp``,
+            # already computed above -- re-hashing it would hash the same
+            # frame twice.  Only a genuine merge (stored bars unioned in)
+            # needs a fresh hash of the merged result.
+            final_fp = fp if final is clean else fingerprint(final)
             if grew:
                 out.sessions_extended += 1
                 # Count only the *new* bars.  Counting the merged total would report
@@ -1684,7 +2246,7 @@ class PanelStore:
                 out.bars_written += len(final)
             manifest_rows.append({
                 "ticker": ticker, "session": day_str, "bars": len(final),
-                "fingerprint": fingerprint(final), "observed_fingerprint": fp,
+                "fingerprint": final_fp, "observed_fingerprint": fp,
                 "n_revisions": 0,
                 "first_bar": final["timestamp"].iloc[0], "last_bar": final["timestamp"].iloc[-1],
             })
@@ -1722,80 +2284,118 @@ class PanelStore:
         clean = clean.sort_values("timestamp").reset_index(drop=True)
         exists = os.path.isfile(path)
 
-        stored_fp = self._file_fingerprint(path) if exists else None
-        incoming_fp = fingerprint(clean)
-
-        # final and keep are used after the if/else block; initialise them to clean
-        final = clean
-        keep = [c for c in final.columns if c in (*OHLCV, "timestamp", "ticker", "session")]
-
-        if exists and stored_fp is not None and stored_fp == incoming_fp:
-            out.sessions_unchanged = len(clean)
+        if not exists:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            keep = [c for c in STORED_COLUMNS if c in clean.columns]
+            _write_partition(clean[keep].sort_values("timestamp"), path)
+            out.bars_written = len(clean)
+            out.sessions_written = len(clean)
+            self._write_manifest(self._daily_manifest_rows(ticker, clean))
             return out
 
-        if exists and stored_fp != incoming_fp:
-            # Which days moved?  Only those can be revisions, and naming them is the
-            # whole point -- "the archive changed" is not actionable, "2024-03-01 was
-            # revised" is.
-            try:
-                stored = pd.read_parquet(path)
-            except Exception:  # noqa: BLE001 - treated as empty; the write proceeds
-                logger.warning("stored daily partition unreadable: %s", path,
-                               exc_info=True)
-                stored = pd.DataFrame()
-            changed = self._daily_changed_sessions(stored, clean)
-            unsettled = [d for d in changed
-                         if not self._session_settled(pd.Timestamp(d).date(), clean,
-                                                      timeframe="1d")]
-            settled = sorted(set(changed) - set(unsettled))
-            if unsettled:
-                out.sessions_extended = len(unsettled)
+        # Read the stored file once.  The previous shape fingerprinted the
+        # whole stored file and the whole incoming frame, then -- on any
+        # difference, which for an incremental sync is *always* (a new day
+        # was appended) -- re-read the file, merged, rewrote the entire
+        # history and re-emitted a manifest row for every session the
+        # ticker has ever held.  An incremental sync therefore cost a full
+        # rewrite per ticker: ~0.3s of merge + ~0.3s of manifest rows each,
+        # ~5 minutes over the index, to add a handful of bars.
+        try:
+            stored = pd.read_parquet(path)
+        except Exception:  # noqa: BLE001 - treated as empty; the write proceeds
+            logger.warning("stored daily partition unreadable: %s", path,
+                           exc_info=True)
+            stored = pd.DataFrame()
+
+        if stored.empty:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            keep = [c for c in STORED_COLUMNS if c in clean.columns]
+            _write_partition(clean[keep].sort_values("timestamp"), path)
+            out.bars_written = len(clean)
+            out.sessions_written = len(clean)
+            self._write_manifest(self._daily_manifest_rows(ticker, clean))
+            return out
+
+        # Which incoming sessions are new, unchanged, or changed?  Only the
+        # changed ones can be revisions, and naming them is the whole point
+        # -- "the archive changed" is not actionable, "2024-03-01 was
+        # revised" is.  New sessions are growth by definition.
+        stored_sessions = set(stored["session"].astype(str))
+        incoming_sessions = set(clean["session"].astype(str))
+        new_sessions = sorted(incoming_sessions - stored_sessions)
+        changed = self._daily_changed_sessions(stored, clean)
+        # ``_daily_changed_sessions`` reports sessions absent from the stored
+        # file as changed too; those are the new ones above, not revisions.
+        changed = [d for d in changed if d in stored_sessions]
+        unsettled = [d for d in changed
+                     if not self._session_settled(pd.Timestamp(d).date(), clean,
+                                                  timeframe="1d")]
+        settled = sorted(set(changed) - set(unsettled))
+        if unsettled:
+            out.sessions_extended = len(unsettled)
+            out.issues.append(
+                "{}: {} session(s) in progress ({}); merged".format(
+                    ticker, len(unsettled), ", ".join(sorted(unsettled)[:3]))
+            )
+        if settled:
+            if policy == "error":
+                out.sessions_rejected = len(settled)
+                out.errors.append(
+                    "{}: CLOSED session(s) differ from stored content: {}; "
+                    "policy='error'".format(ticker, ", ".join(settled[:3])))
+                return out
+            if policy == "flag":
+                out.sessions_revised = len(settled)
                 out.issues.append(
-                    "{}: {} session(s) in progress ({}); merged".format(
-                        ticker, len(unsettled), ", ".join(sorted(unsettled)[:3]))
-                )
-            if settled:
-                if policy == "error":
-                    out.sessions_rejected = len(settled)
-                    out.errors.append(
-                        "{}: CLOSED session(s) differ from stored content: {}; "
-                        "policy='error'".format(ticker, ", ".join(settled[:3])))
+                    "{}: REVISED closed session(s) differ from stored "
+                    "content ({}); kept existing file".format(
+                        ticker, ", ".join(settled[:3])))
+                # A revision is recorded per session against the *stored*
+                # fingerprint, which is what the manifest is for.
+                self._record_daily_revisions(ticker, stored, clean, settled)
+                if not unsettled and not new_sessions:
                     return out
-                if policy == "flag":
-                    out.sessions_revised = len(settled)
-                    out.issues.append(
-                        "{}: REVISED closed session(s) differ from stored "
-                        "content ({}); kept existing file".format(
-                            ticker, ", ".join(settled[:3])))
-                    # A revision is recorded per session against the *stored*
-                    # fingerprint, which is what the manifest is for.
-                    self._record_daily_revisions(ticker, stored, clean, settled)
-                    if not unsettled:
-                        return out
-                    # **A settled day must not be merged just because an unsettled one
-                    # was.**  Dropping the revised rows and keeping only the in-progress
-                    # ones is what makes the two rules coexist: otherwise a single
-                    # still-trading session would let every revised settled day
-                    # through, and the §B warning would be silenced by an unrelated
-                    # row.  This is the case a coarse "does anything differ?" test
-                    # cannot see, because it needs *both* kinds of difference at once.
-                    drop = set(settled)
-                    clean = clean.loc[~clean["session"].astype(str).isin(drop)]
-                    clean = clean.reset_index(drop=True)
-                    if clean.empty:  # pragma: no cover - settled non-empty above
-                        return out
-                else:
-                    out.sessions_revised = len(settled)
+                # **A settled day must not be merged just because an unsettled one
+                # was.**  Dropping the revised rows and keeping only the in-progress
+                # ones is what makes the two rules coexist: otherwise a single
+                # still-trading session would let every revised settled day
+                # through, and the §B warning would be silenced by an unrelated
+                # row.  This is the case a coarse "does anything differ?" test
+                # cannot see, because it needs *both* kinds of difference at once.
+                drop = set(settled)
+                clean = clean.loc[~clean["session"].astype(str).isin(drop)]
+                clean = clean.reset_index(drop=True)
+                if clean.empty:  # pragma: no cover - settled non-empty above
+                    return out
+            else:
+                out.sessions_revised = len(settled)
+
+        # Delta to apply: brand-new sessions plus unsettled (still-trading)
+        # changes.  Settled changes under "replace" are in ``settled`` and
+        # are applied too; under "flag" they were dropped above.
+        apply_sessions = set(new_sessions) | set(unsettled)
+        if policy == "replace":
+            apply_sessions |= set(settled)
+        delta = clean.loc[clean["session"].astype(str).isin(apply_sessions)]
+        unchanged_count = len(incoming_sessions) - len(apply_sessions)
+        if delta.empty:
+            out.sessions_unchanged = unchanged_count
+            return out
 
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        before = self._stored_rows(path) if exists else 0
-        final = self._merge_growth(path, clean) if exists else clean
-        keep = [c for c in final.columns
-                if c in (*OHLCV, "timestamp", "ticker", "session")]
-        final[keep].sort_values("timestamp").to_parquet(path, index=False)
+        before = len(stored)
+        final = self._merge_growth(path, delta)
+        keep = [c for c in STORED_COLUMNS if c in final.columns]
+        _write_partition(final[keep].sort_values("timestamp"), path)
         out.bars_written = max(0, len(final) - before)
-        out.sessions_written = len(final)
-        self._write_manifest(self._daily_manifest_rows(ticker, final))
+        out.sessions_written = len(new_sessions)
+        out.sessions_unchanged = unchanged_count
+        # Manifest rows only for the sessions this write touched.  Emitting
+        # one row per session the ticker has ever held made every
+        # incremental sync re-hash and re-emit ~4.2M rows.
+        touched = final.loc[final["session"].astype(str).isin(apply_sessions)]
+        self._write_manifest(self._daily_manifest_rows(ticker, touched))
         return out
 
     @staticmethod
@@ -1902,6 +2502,71 @@ class PanelStore:
         """
         return scan_partitions(self.root, tickers=tickers, since=since, until=until,
                                on_unreadable=on_unreadable)
+
+    def load_scan_frame(self, ticker: str) -> Optional[pd.DataFrame]:
+        """One ticker's ``[timestamp, close]`` bars, for the Scan tab's scoring.
+
+        The scan scores every ticker in the archive, so its read has to be
+        cheap per ticker in a way :meth:`load` is not.  ``load`` walks the
+        *whole* tree through :func:`_iter_partition_files` even when asked
+        for one ticker -- 529 ``ticker=`` directories and ~36k partition
+        files stat'ed per call on the minute archive -- and decodes every
+        stored column.  Measured on that archive: ~0.25s per ticker, of
+        which the walk is the larger half, so a 529-ticker scan spent
+        ~130s just opening files it then threw away.  This reads the one
+        ticker's directory directly and projects to the two columns the
+        matcher and the scan chart actually consume (``close`` for the
+        features and the forward paths, ``timestamp`` for the pinned
+        anchors and the axis labels): ~0.04s per ticker, and the pipeline
+        built from the result is identical to the one built from the full
+        frame, because nothing downstream of the archive reads
+        open/high/low/volume.
+
+        Both layouts are read, flat file first then ``date=`` partitions,
+        with the same de-duplication on ``timestamp`` (``keep="last"``)
+        that :func:`scan_partitions` applies across layouts, so a ticker
+        holding both contributes each bar once.  An unreadable partition
+        is skipped, as in :func:`scan_partitions`; a ticker with no
+        readable bars -- absent, empty, or every partition corrupt --
+        returns ``None`` so the caller can record *why* it was skipped
+        instead of guessing from an empty frame.
+        """
+        tdir = os.path.join(self.root, "ticker={}".format(str(ticker).upper()))
+        if not os.path.isdir(tdir):
+            return None
+        paths: list[str] = []
+        flat = os.path.join(tdir, "bars.parquet")
+        if os.path.isfile(flat):
+            paths.append(flat)
+        try:
+            entries = sorted(os.listdir(tdir))
+        except OSError:
+            logger.warning("scan frame directory unreadable: %s", tdir, exc_info=True)
+            return None
+        for entry in entries:
+            if not entry.startswith("date="):
+                continue
+            path = os.path.join(tdir, entry, "bars.parquet")
+            if os.path.isfile(path):
+                paths.append(path)
+        frames: list[pd.DataFrame] = []
+        for path in paths:
+            try:
+                frames.append(pd.read_parquet(path, columns=["timestamp", "close"]))
+            except Exception:  # noqa: BLE001 - skip, as scan_partitions does
+                logger.warning("unreadable partition skipped: %s", path, exc_info=True)
+                continue
+        if not frames:
+            return None
+        out = pd.concat(frames, ignore_index=True)
+        out["timestamp"] = pd.to_datetime(out["timestamp"], utc=True, errors="coerce")
+        out = out.loc[out["timestamp"].notna()]
+        if out.empty:
+            return None
+        out = (out.drop_duplicates(subset=["timestamp"], keep="last")
+                  .sort_values("timestamp")
+                  .reset_index(drop=True))
+        return out if not out.empty else None
 
     def per_ticker(self, *, tickers: Optional[Sequence[str]] = None,
                    since: Optional[str] = None, until: Optional[str] = None,

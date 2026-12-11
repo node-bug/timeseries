@@ -486,7 +486,8 @@ class TestPlacebo:
 
 
 def bars_to_path(bars: pd.DataFrame):
-    import tempfile, os
+    import os
+    import tempfile
     fd, path = tempfile.mkstemp(suffix=".csv")
     os.close(fd)
     bars.to_csv(path, index=False)
@@ -804,8 +805,7 @@ class TestWalkForwardSessionBoundary:
 
         bars = session_bars(FIXTURE_BARS)
         pipe = Pipeline.from_frame(bars, length=60)
-        res = walk_forward(pipe, k=30, horizon=15, stride=200, warmup=2000,
-                           max_steps=10)
+        res = walk_forward(pipe, k=30, horizon=15, stride=200, warmup=2000)
         assert res.n_predictions > 0
         assert np.isfinite(res.p_value)
         assert res.stride == 200
@@ -841,6 +841,5 @@ class TestWalkForwardSessionBoundary:
 
         bars = session_bars(FIXTURE_BARS)
         pipe = Pipeline.from_frame(bars, length=60)
-        res = walk_forward(pipe, k=30, horizon=15, stride=400, warmup=3000,
-                           max_steps=8)
+        res = walk_forward(pipe, k=30, horizon=15, stride=400, warmup=3000)
         assert res.n_predictions > 0

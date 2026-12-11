@@ -23,6 +23,7 @@ from timeseries.store import (
     CONSTITUENTS_NAME,
     UNKNOWN_SECTOR,
     PanelStore,
+    cohort_symbols,
     constituents_path,
     read_constituents,
     read_sectors,
@@ -569,3 +570,151 @@ class TestTheIncrementalSkipIsPerTicker:
                  "--start", "2026-10-01", "--end", "2026-10-03", "--incremental"])
         # The day was fetched, not skipped, because AAPL did not hold it.
         assert fetched, "the day was skipped even though AAPL did not hold it"
+
+
+# --------------------------------------------------------------------------- #
+# The cohort: constituents + held extras + new additions
+# --------------------------------------------------------------------------- #
+class TestTheCohortIsAUnion:
+    """A default sync must keep **every held symbol** current, not just the index.
+
+    The defect: the default universe was the fresh constituent scrape alone, so
+    a non-constituent extra fetched once with ``--tickers`` (``BTC-USD``,
+    ``QQQ``, ``CL=F``) was registered and then never synced again -- it fell
+    permanently behind the frontier while the sidebar reported the cohort
+    current.  The cohort is the union of the fresh scrape, the registry and
+    the partitions on disk; each source alone loses a different population.
+    """
+
+    def test_an_extra_on_disk_is_in_the_cohort(self, tmp_path):
+        root = str(tmp_path)
+        os.makedirs(os.path.join(root, "ticker=BTC-USD"), exist_ok=True)
+        os.makedirs(os.path.join(root, "ticker=AAPL"), exist_ok=True)
+        assert cohort_symbols(root, ["AAPL"]) == ["AAPL", "BTC-USD"]
+
+    def test_an_extra_only_in_the_registry_is_in_the_cohort(self, tmp_path):
+        # Bars written, registry row present, partitions since lost: still a
+        # cohort member a sync is responsible for.
+        root = str(tmp_path)
+        register_symbols(root, ["QQQ"])
+        assert "QQQ" in cohort_symbols(root, ["AAPL"])
+
+    def test_a_new_constituent_joins_on_the_run_that_discovers_it(self, tmp_path):
+        root = str(tmp_path)
+        assert cohort_symbols(root, ["AAPL", "NEWCO"]) == ["AAPL", "NEWCO"]
+
+    def test_class_share_spellings_collapse_to_one_member(self, tmp_path):
+        # The registry spells Berkshire ``BRK.B``; disk and Yahoo say ``BRK-B``.
+        # As two members, the stale duplicate spelling reads as a permanently
+        # lagging ticker.  As one, it is simply Berkshire.
+        root = str(tmp_path)
+        os.makedirs(os.path.join(root, "ticker=BRK-B"), exist_ok=True)
+        os.makedirs(os.path.join(root, "ticker=BRK.B"), exist_ok=True)
+        register_symbols(root, ["BRK.B"])
+        assert cohort_symbols(root, ["BRK.B"]) == ["BRK-B"]
+
+    def test_a_missing_archive_is_exactly_the_constituents_handed_to_it(self, tmp_path):
+        root = str(tmp_path / "never_built")
+        assert cohort_symbols(root, ["AAPL", "MSFT"]) == ["AAPL", "MSFT"]
+        assert cohort_symbols(root) == []
+
+    def test_the_minute_default_run_syncs_held_extras(self, monkeypatch, tmp_path):
+        """End to end: no ``--tickers``, and the fetch list is the cohort."""
+        root = str(tmp_path)
+        os.makedirs(os.path.join(root, "ticker=BTC-USD"), exist_ok=True)
+        monkeypatch.setattr(
+            DS, "fetch_sp500_constituents",
+            lambda: sp500_table("AAPL|Information Technology"))
+        fetched = {}
+
+        def fake_fetch(symbols, start, end, **kwargs):
+            fetched["symbols"] = list(symbols)
+            return {s: minute_frame() for s in symbols}
+
+        monkeypatch.setattr(DS, "_fetch", fake_fetch)
+        DS.main(["--root", root, "--start", SETTLED, "--end", SETTLED])
+        assert fetched["symbols"] == ["AAPL", "BTC-USD"]
+
+    def test_the_daily_default_run_syncs_held_extras(self, monkeypatch, tmp_path):
+        root = str(tmp_path)
+        os.makedirs(os.path.join(root, "ticker=QQQ"), exist_ok=True)
+        monkeypatch.setattr(
+            DD, "fetch_sp500_constituents",
+            lambda: sp500_table("AAPL|Information Technology"))
+        fetched = {}
+
+        def fake_fetch(symbols, **kwargs):
+            fetched["symbols"] = list(symbols)
+            return {s: daily_frame() for s in symbols}
+
+        monkeypatch.setattr(DD, "_fetch", fake_fetch)
+        DD.main(["--root", root, *WINDOW])
+        assert fetched["symbols"] == ["AAPL", "QQQ"]
+
+    def test_an_explicit_tickers_run_stays_exact(self, monkeypatch, tmp_path):
+        # ``--tickers`` means *only* these symbols -- the cohort union must not
+        # leak held extras into a run the operator scoped by hand.
+        root = str(tmp_path)
+        os.makedirs(os.path.join(root, "ticker=BTC-USD"), exist_ok=True)
+        fetched = {}
+
+        def fake_fetch(symbols, start, end, **kwargs):
+            fetched["symbols"] = list(symbols)
+            return {s: minute_frame() for s in symbols}
+
+        monkeypatch.setattr(DS, "_fetch", fake_fetch)
+        DS.main(["--root", root, "--tickers", "AAPL",
+                 "--start", SETTLED, "--end", SETTLED])
+        assert fetched["symbols"] == ["AAPL"]
+
+
+# --------------------------------------------------------------------------- #
+# Streaming fetch/write: batches land on disk as they arrive
+# --------------------------------------------------------------------------- #
+class TestStreamingFetchAndWrite:
+    """``--workers > 1`` overlaps download with write; the bars must be the same.
+
+    The streaming shape writes each batch from inside the fetch callback
+    instead of after the whole universe has downloaded.  These tests pin the
+    two properties that shape must not break: every fetched symbol is still
+    written and registered (including when a fetcher ignores the callback,
+    as the test doubles above do), and concurrent batches return the same
+    union as sequential ones.
+    """
+
+    def test_concurrent_batches_return_the_same_union(self, monkeypatch):
+        def fake_batch(chunk, start, end, **kwargs):
+            return {s: minute_frame() for s in chunk}
+
+        monkeypatch.setattr(DS, "_download_batch", fake_batch)
+        syms = ["S%02d" % i for i in range(60)]
+        seq = DS._fetch(syms, DS._parse_date(SETTLED), DS._parse_date(SETTLED),
+                        batch_size=25, pause=0)
+        par = DS._fetch(syms, DS._parse_date(SETTLED), DS._parse_date(SETTLED),
+                        batch_size=25, pause=0, workers=3)
+        assert set(par) == set(seq) == set(syms)
+
+    def test_the_daily_concurrent_fetch_returns_the_same_union(self, monkeypatch):
+        def fake_batch(symbols, start, end):
+            return {s: daily_frame() for s in symbols}
+
+        monkeypatch.setattr(DD, "_download_batch", fake_batch)
+        syms = ["S%02d" % i for i in range(120)]
+        start, end = DD._parse_date(SETTLED), DD._parse_date("2026-09-04")
+        seq = DD._fetch(syms, start=start, end=end, batch_size=50, pause=0)
+        par = DD._fetch(syms, start=start, end=end, batch_size=50, pause=0, workers=3)
+        assert set(par) == set(seq) == set(syms)
+
+    def test_a_streaming_run_writes_and_registers_every_symbol(self, monkeypatch, tmp_path):
+        root = str(tmp_path)
+        monkeypatch.setattr(
+            DS, "fetch_sp500_constituents",
+            lambda: sp500_table("AAPL|Information Technology",
+                                "MSFT|Information Technology"))
+        monkeypatch.setattr(
+            DS, "_download_batch",
+            lambda chunk, start, end, **kw: {s: minute_frame() for s in chunk})
+        assert DS.main(["--root", root, "--start", SETTLED, "--end", SETTLED,
+                        "--workers", "2"]) == 0
+        assert set(PanelStore(root).tickers()) == {"AAPL", "MSFT"}
+        assert verify_manifest(root)["consistent"]

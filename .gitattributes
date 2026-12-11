@@ -59,52 +59,7 @@
 # explicit that they are *not* binary and never were intended to be.
 *.csv text eol=lf
 
-# Set binary files as binary
-*.png binary
-*.jpg binary
-*.jpeg binary
-*.gif binary
-*.ico binary
-*.svg binary
-*.pdf binary
-*.zip binary
-*.tar binary
-*.gz binary
-
-# Set executable files as executable
-*.sh executable
-*.py executable
-*.js executable
-*.sh executable
-
-# Set specific file types
-*.md text
-*.txt text
-*.json text
-*.yaml text
-*.yml text
-*.xml text
-*.html text
-*.css text
-*.js text
-*.ts text
-*.py text
-*.java text
-*.cpp text
-*.c text
-*.h text
-*.hpp text
-*.go text
-*.rs text
-*.php text
-*.rb text
-*.pl text
-*.sql text
-*.sh text
-*.bat text
-*.cmd text
-
-# Set specific file types as binary
+# Binary files: images, archives, media, and native libraries.
 *.png binary
 *.jpg binary
 *.jpeg binary
@@ -129,7 +84,9 @@
 *.flac binary
 *.ogg binary
 
-# Set specific file types as text with specific line endings
+# Text files with LF line endings.  The catch-all above already sets this; the
+# explicit list documents the source types the repo is written in.  Windows
+# batch files are the one exception: CRLF, as cmd.exe expects.
 *.md text eol=lf
 *.txt text eol=lf
 *.json text eol=lf
@@ -156,30 +113,6 @@
 *.bat text eol=crlf
 *.cmd text eol=crlf
 
-# Set specific file types as binary with specific line endings
-*.png binary
-*.jpg binary
-*.jpeg binary
-*.gif binary
-*.ico binary
-*.svg binary
-*.pdf binary
-*.zip binary
-*.tar binary
-*.gz binary
-*.7z binary
-*.rar binary
-*.exe binary
-*.dll binary
-*.so binary
-*.dylib binary
-*.mp3 binary
-*.mp4 binary
-*.avi binary
-*.mov binary
-*.wav binary
-*.flac binary
-*.ogg binary
 # --------------------------------------------------------------------------- #
 # The plotly.js bundle path -- binary, and LAST so it wins over the generic
 # ``*.js text`` rules above (Git applies the last matching rule per attribute).

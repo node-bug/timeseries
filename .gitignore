@@ -71,6 +71,8 @@ data/
 # narrowed to specific subdirectories.
 manifest.csv.tmp.*
 manifest.csv.lock
+manifest.parquet.tmp.*
+.manifest.lock
 *.tmp.*
 
 # --------------------------------------------------------------------------- #

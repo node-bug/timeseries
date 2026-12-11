@@ -54,7 +54,14 @@ import pandas as pd
 from . import matrix_profile as MP
 from .features import build_features, finalize_features
 from .forecast import MIN_MATCHES, conditional_forecast
-from .matching import DEFAULT_AMPLITUDE_WEIGHT
+from .matching import (
+    DEFAULT_AMPLITUDE_WEIGHT,
+    exclusion_mask,
+    forward_horizon_valid_mask,
+    forward_returns,
+    non_max_suppression,
+    zscore,
+)
 from .store import PanelStore, session_et
 
 __all__ = [
@@ -246,8 +253,6 @@ def _horizon_admissible(frame: pd.DataFrame, m: int,
     function for the same reason it is not at module scope: this is the only
     place that calls it.
     """
-    from .matching import forward_horizon_valid_mask
-
     n_windows = max(0, len(frame) - int(m) + 1) if frame is not None else 0
     if max_horizon is None or frame is None or len(frame) == 0:
         return np.ones(n_windows, dtype=bool)
@@ -518,8 +523,6 @@ def find_panel_matches(
         the query's own window would make every remaining match look rarer than it
         is, which is the inflation §E exists to prevent.
     """
-    from .matching import non_max_suppression, exclusion_mask
-
     q = np.asarray(query, dtype=float)
     if q.ndim == 1:
         q = q[:, None]
@@ -622,6 +625,25 @@ def find_panel_matches(
                     for sym, d in dists.items():
                         mv = np.asarray(moves.get(sym, np.full(d.shape, np.nan)),
                                         dtype=float)
+                        # **A move profile must align element-wise with its
+                        # ticker's distance profile.**  ``moves`` is a caller
+                        # input, and a profile built from a different frame
+                        # (raw bars rather than the feature-aligned frame, or
+                        # a snapshot taken before the archive grew) is longer
+                        # or shorter than ``d`` -- which used to reach the
+                        # pooled ``sqrt`` below as a broadcast ``ValueError``
+                        # and kill the whole search.  Reconcile to ``d``'s
+                        # length instead: truncate the overhang, pad the
+                        # shortfall with NaN (a zero penalty, i.e. pure shape
+                        # for the windows the profile does not cover).  The
+                        # head of the profile is the part that still addresses
+                        # the same windows, so it is the part kept.
+                        if mv.size != d.size:
+                            fixed = np.full(d.shape, np.nan)
+                            keep = min(mv.size, d.size)
+                            if keep:
+                                fixed[:keep] = mv[:keep]
+                            mv = fixed
                         p = amplitude_weight * ref * (mv - q_move) / scale
                         pen_parts.append(np.where(np.isfinite(mv), p, 0.0))
                     pooled = np.sqrt(pooled**2 + np.concatenate(pen_parts)**2)
@@ -887,8 +909,6 @@ class PanelSearch:
         level from the larger series (§BC: query and candidate are normalised
         identically, and STUMPY re-normalises the query again internally).
         """
-        from .matching import zscore
-
         entry = self.panel.get(ticker)
         if entry is None:
             return None
@@ -1130,5 +1150,4 @@ def _forward_returns(close: np.ndarray, starts: np.ndarray, m: int, horizons) ->
     anchor rule (the return must start *after* the window, never inside it) is defined
     once.  Re-deriving it here would be a second place for the §Z1 bug to reappear.
     """
-    from .matching import forward_returns as _fwd
-    return _fwd(close, starts, m, horizons)
+    return forward_returns(close, starts, m, horizons)

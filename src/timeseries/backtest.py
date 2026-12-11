@@ -27,8 +27,7 @@ from . import matching as M
 from .forecast import block_bootstrap_ci, permutation_test
 from .pipeline import Pipeline
 
-__all__ = ["BacktestResult", "WalkForwardStep", "walk_forward",
-           "pattern_walk_forward", "evaluate_predictions"]
+__all__ = ["BacktestResult", "walk_forward", "evaluate_predictions"]
 
 
 @dataclass
@@ -150,7 +149,6 @@ def walk_forward(
     fee_bps: float = 0.0,
     n_perm: int = 500,
     seed: int = 0,
-    max_steps: int | None = None,
 ) -> BacktestResult:
     """Re-run the matcher at successive points in time, using only prior data.
 
@@ -158,8 +156,12 @@ def walk_forward(
     ``i`` to ``i + horizon``, and the realised return is compared.  Steps are spaced by
     ``stride >= horizon`` so that no two predictions share bars -- the fix for Z3.
 
-    A rolling re-search over every step is expensive; ``stride`` trades resolution for
-    runtime.  This is still a walk-forward test, not a single split.
+    The run always covers the whole archive after ``warmup``: there is no step
+    budget to tune.  A truncated run is a prefix of the full one, and its running
+    hit rate is a random walk whose extremes occur early, so picking the cutoff
+    with the best-looking rate is selecting on noise.  A rolling re-search over
+    every step is expensive; ``stride`` trades resolution for runtime.  This is
+    still a walk-forward test, not a single split.
     """
     if not pipe.ready:
         return BacktestResult(0, stride or horizon, float("nan"),
@@ -179,7 +181,6 @@ def walk_forward(
     amp_series = pipe.log_returns
 
     i = warmup
-    n_steps = 0
     while i + horizon < n:
         history_matrix = pipe.matrix[:i]
         if len(history_matrix) < pipe.length + 50:
@@ -219,132 +220,9 @@ def walk_forward(
                 acts.append(float(np.log(pipe.close[i + horizon] / pipe.close[i])))
 
         i += step
-        n_steps += 1
-        if max_steps and n_steps >= max_steps:
-            break
 
     return evaluate_predictions(
         np.array(preds), np.array(acts),
         horizon=horizon, stride=step, fee_bps=fee_bps, n_perm=n_perm, seed=seed,
     )
 
-
-@dataclass
-class WalkForwardStep:
-    """One out-of-sample pattern step: what the matcher predicted at ``index``.
-
-    ``predicted`` is the mean forward return of the matched windows and ``actual``
-    the realised forward return over ``[index, index + horizon)``.  A step the
-    matcher could not answer (too few matches) carries ``predicted = NaN`` and
-    ``hit = False`` -- it is *skipped*, not scored as a miss, so the hit rate is
-    computed over the steps that were actually scored.  ``n_matches`` is carried
-    so the caller can tell "no evidence" from "the matcher was wrong".
-    """
-
-    step: int
-    index: int
-    predicted: float
-    actual: float
-    hit: bool
-    n_matches: int = 0
-
-
-def pattern_walk_forward(
-    pipe: Pipeline,
-    *,
-    k: int = 10,
-    horizon: int = 5,
-    warmup: int = 1500,
-    max_steps: int | None = None,
-    amplitude_weight: float = M.DEFAULT_AMPLITUDE_WEIGHT,
-    min_matches: int = 5,
-) -> dict:
-    """Re-run the matcher at successive points in time, reporting a hit rate.
-
-    The Pattern WF tab's experiment with the cost model removed: same matcher,
-    same stride rule (``max(horizon, length // 2)``), same no-peeking contract
-    as :func:`walk_forward` -- reported as a hit rate and a path rather than as
-    lift, a bootstrap interval and a permutation p-value.
-
-    At each step ``i`` the matcher sees bars ``[0, i)`` only, predicts the return
-    from ``i`` to ``i + horizon`` (the mean forward return of its matches), and
-    is scored against what actually happened.  A step with fewer than
-    ``min_matches`` usable matches is *skipped*: its row carries
-    ``predicted = NaN`` and ``hit = False`` rather than being counted wrong,
-    because "no evidence" is not "the matcher was wrong".
-
-    Returns a dict with ``rows`` (one :class:`WalkForwardStep` per step),
-    ``hits``, ``steps``, ``hit_rate`` (hits over scored steps; NaN when no step
-    was scored), ``stride``, ``horizon`` and ``note``.  A pipeline that is not
-    ready yields zero steps and a note saying so -- a verdict, not an empty run
-    that reads as "no edge found".
-    """
-    horizon = int(horizon)
-    if pipe is None or not getattr(pipe, "ready", False):
-        return {
-            "rows": [], "hits": 0, "steps": 0, "hit_rate": float("nan"),
-            "stride": max(horizon, 1), "horizon": horizon,
-            "note": "the pipeline is not ready, so no step could be scored",
-        }
-
-    n = int(pipe.n_bars)
-    length = int(pipe.length)
-    stride = max(horizon, length // 2)
-    amp_series = pipe.log_returns
-    close = np.asarray(pipe.close, dtype=float)
-
-    rows: list[WalkForwardStep] = []
-    i = int(warmup)
-    step_no = 0
-    while i + horizon < n:
-        if max_steps is not None and step_no >= int(max_steps):
-            break
-        history = pipe.matrix[:i]
-        if len(history) < length + 50:
-            break
-
-        # Same censoring as walk_forward, built on the history slice only: a
-        # mask built from the full series would leak later session boundaries
-        # into a step that is supposed to be blind.
-        n_starts = len(history)
-        vm_full = pipe.forward_horizon_mask(length, horizon)
-        vm = None if vm_full is None else vm_full[:n_starts - length + 1]
-
-        q = M.Query.from_span(history, n_starts - length, n_starts)
-        res = M.find_matches(history, q, k=k,
-                             amplitude_weight=amplitude_weight,
-                             amplitude_series=amp_series[:i],
-                             valid_mask=vm)
-
-        mstarts = np.array([m.start for m in res.matches], dtype=np.int64)
-        predicted = float("nan")
-        n_matches = 0
-        if mstarts.size >= min_matches:
-            fwd = M.forward_returns(close, mstarts, length, [horizon])[horizon]
-            fwd = fwd[np.isfinite(fwd)]
-            n_matches = int(fwd.size)
-            if fwd.size >= min_matches:
-                predicted = float(fwd.mean())
-            else:
-                n_matches = int(fwd.size)
-
-        actual = float(np.log(close[i + horizon] / close[i]))
-        hit = bool(np.isfinite(predicted) and np.sign(predicted) == np.sign(actual))
-        rows.append(WalkForwardStep(
-            step=step_no, index=int(i), predicted=predicted, actual=actual,
-            hit=hit, n_matches=n_matches,
-        ))
-        step_no += 1
-        i += stride
-
-    scored = [r for r in rows if np.isfinite(r.predicted)]
-    hits = sum(1 for r in scored if r.hit)
-    return {
-        "rows": rows,
-        "hits": hits,
-        "steps": len(scored),
-        "hit_rate": (hits / len(scored)) if scored else float("nan"),
-        "stride": stride,
-        "horizon": horizon,
-        "note": "" if scored else "no step produced enough matches to score",
-    }

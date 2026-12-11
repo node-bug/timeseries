@@ -561,16 +561,17 @@ def test_history_and_projection_share_the_anchor_bar(pipe, path):
     )
 
 
-def test_the_two_halves_meet_at_zero(pipe, path):
-    """The join is seamless: both sides are exactly 0% at the boundary.
+def test_the_two_halves_meet_at_the_anchor_close(pipe, path):
+    """The join is seamless: both sides are the anchor close at the boundary.
 
-    The history is rebased to the archive's last close and the projection's offset 0
-    is that same bar, so the two meet at zero.  This is what keeps the chart in one
-    unit -- a percent projection drawn against a dollar history would jump here.
+    In price units the history's last bar and the projection's offset 0 are the
+    same bar at the same price.  This is what keeps the chart in one unit -- a
+    percent projection drawn against a dollar history would jump here.
     """
-    fig = build_forecast_path_figure(pipe, path)
-    assert float(fig.data[0].y[-1]) == pytest.approx(0.0, abs=1e-9)
-    assert float(fig.data[-1].y[0]) == pytest.approx(0.0, abs=1e-9)
+    fig = build_forecast_path_figure(pipe, path, units="price")
+    anchor_close = float(pipe.close[-1])
+    assert float(fig.data[0].y[-1]) == pytest.approx(anchor_close, abs=1e-9)
+    assert float(fig.data[-1].y[0]) == pytest.approx(anchor_close, abs=1e-9)
 
 
 def test_projected_ticks_are_clock_times_on_minute_data(pipe, path):
@@ -588,14 +589,21 @@ def test_projected_ticks_are_clock_times_on_minute_data(pipe, path):
     fig = build_forecast_path_figure(pipe, path)
     tickvals = list(fig.layout.xaxis.tickvals)
     labels = list(fig.layout.xaxis.ticktext)
-    # History ticks carry full timestamps ("February 2, 2026 17:00"); projection
-    # ticks are bare clock times. The last history tick is the last one whose
-    # label carries a year.
-    anchor = max(int(v) for v, t in zip(tickvals, labels) if ", 2026" in str(t))
+    # The anchor is the last bar of real tape: ``pipe.n_bars - 1``.  History
+    # ticks are clock times (full stamp only on the first tick / a date
+    # change -- see ``axis_tick_labels``), so the anchor can no longer be
+    # found by looking for a year in the labels.
+    anchor = pipe.n_bars - 1
     projected = [(int(v), t) for v, t in zip(tickvals, labels) if v > anchor]
     assert projected, "projection must carry its own tick labels"
-    # Every projected tick is a clock time HH:MM.
-    assert all(re.fullmatch(r"\d{2}:\d{2}", str(t)) for _, t in projected)
+    # Every projected tick is a clock time HH:MM -- except the first tick on a
+    # new display-zone date, which carries the full stamp so a projection
+    # crossing midnight does not read as going backwards (see
+    # ``_proj_axis_ticktext``).  This 240-bar projection crosses midnight UTC,
+    # so exactly that case is exercised here.
+    for _, t in projected:
+        assert re.fullmatch(r"\d{2}:\d{2}", str(t)) or \
+            re.fullmatch(r"[A-Z][a-z]+ \d{1,2}, \d{4} \d{2}:\d{2}", str(t)), t
     anchor_ts = pd.Timestamp(pipe.bars["timestamp"].iloc[anchor])
     # **Every offset is one minute per bar from the anchor, not one session per
     # bar.**  Checking only the first tick -- the previous assertion -- let a
@@ -608,8 +616,14 @@ def test_projected_ticks_are_clock_times_on_minute_data(pipe, path):
     # the projection's x-position for offset ``o`` is ``anchor + o``, because offset 0
     # *is* the anchor bar.  It used to be ``anchor + 1 + o``, which put every label
     # one bar behind the bar it named and printed the anchor's own time twice.
+    prev_day = anchor_ts.date()
     for v, t in projected:
-        expected = (anchor_ts + pd.Timedelta(minutes=int(v) - anchor)).strftime("%H:%M")
+        when = anchor_ts + pd.Timedelta(minutes=int(v) - anchor)
+        if when.date() != prev_day:
+            expected = when.strftime("%B %-d, %Y %H:%M")
+            prev_day = when.date()
+        else:
+            expected = when.strftime("%H:%M")
         assert t == expected, (
             "offset %d labelled %s, expected %s" % (v, t, expected)
         )
@@ -661,6 +675,22 @@ def test_short_archive_clamps_history_rather_than_failing(pipe, path):
     """
     fig = build_forecast_path_figure(pipe, path, history_bars=10_000)
     assert len(fig.data[0].x) == pipe.n_bars
+
+
+def test_the_projection_y_axis_is_price(pipe, path):
+    """The Projection tab's axis is price, not percent.
+
+    The reference and panel charts pass ``units="price"``, so the axis title
+    names price and every trace sits on the tape's own scale -- the history's
+    closes and the projection scaled from each match's percent move onto the
+    anchor close.  A percent axis here would show hundredths of a percent on
+    1-minute data, which is the unreadable axis this replaces.
+    """
+    fig = build_forecast_path_figure(pipe, path, units="price")
+    assert "price" in fig.layout.yaxis.title.text.lower()
+    assert "%" not in fig.layout.yaxis.title.text
+    # History is the tape itself, and the projection meets it at the anchor.
+    assert float(fig.data[0].y[-1]) == pytest.approx(float(pipe.close[-1]))
 
 
 # --------------------------------------------------------------------------- #

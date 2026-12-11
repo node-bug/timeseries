@@ -340,8 +340,8 @@ Each tab searches **one ticker's own history** — "when has QQQ done this?". Th
 ### Fetching the panel
 
 ```bash
-python scripts/download_sp500.py                      # all 503 constituents, last ~5 sessions
-python scripts/download_sp500.py --tickers AAPL NVDA  # a named subset
+python scripts/download_sp500.py                      # the full cohort (constituents + held extras), last ~5 sessions
+python scripts/download_sp500.py --tickers AAPL NVDA  # a named subset, exactly those symbols
 python scripts/download_sp500.py --incremental        # only sessions not already stored
 python scripts/download_sp500.py --rebuild-manifest   # repair the index after an interrupted run
 ```
@@ -434,6 +434,16 @@ they hold is a weekend the whole equity cohort is then told it does not need. Th
 old rule — "skip the day if *any* ticker holds it" — starved the 503-name cohort
 by nine trading sessions while the downloader reported it had nothing to do.
 
+**The default universe is the cohort, not the constituent list.** A run with no
+`--tickers` syncs the current S&P 500 constituents *unioned with everything the
+archive already holds* — the registry plus the partitions on disk
+(`timeseries.store.cohort_symbols`). So a non-constituent extra fetched once
+(`--tickers BTC-USD`, `--tickers QQQ`, `--tickers CL=F`) keeps syncing on every
+later default run instead of falling permanently behind, and a name newly added
+to the index joins on the run that discovers it. `--tickers` stays exact: it
+fetches only the symbols named. The sidebar's frontier is measured over this same
+cohort, so a stale extra is reported as behind rather than invisible.
+
 **From the UI:** the sidebar has a **Sync archive now** button under *Archive
 status*, which runs exactly this command, streams its progress, and reports what it
 stored. It is the same script, not a second implementation, so the button and the
@@ -441,11 +451,23 @@ CLI cannot drift apart. On daily it runs `download_daily.py` against
 `data/sp500_daily/` instead — the button follows the resolution chosen at startup.
 
 To automate it, a launchd job or cron entry that runs the same command after the
-close is sufficient:
+close is sufficient. A ready-to-install launchd plist (weekdays 17:30, both
+archives) lives at `scripts/launchd/com.timeseries.sync.plist` — edit the
+`/path/to/timeseries` placeholder, copy it to `~/Library/LaunchAgents/`, and
+`launchctl load` it. The cron equivalent:
 
 ```cron
 30 17 * * 1-5 cd /path/to/timeseries && .venv/bin/python scripts/download_sp500.py --incremental >> /tmp/sp500_sync.log 2>&1
 ```
+
+The cadence matters asymmetrically. The **1-minute archive is a one-way
+ratchet**: Yahoo serves only the last ~30 days of minute bars, so a session
+not downloaded inside that window is gone permanently — sync daily. The
+**daily archive has no retention wall** (decades of history in one request),
+so its sync is a convenience that keeps new sessions and retroactive
+revisions current, not a deadline. The sidebar's staleness warning counts
+*trading sessions* behind the cohort frontier, and flags sessions older than
+Yahoo's window as unrecoverable rather than merely missing.
 
 If a run is interrupted, `python scripts/download_sp500.py --rebuild-manifest` repairs
 the index from the partitions on disk. It never touches the bars themselves.
@@ -456,7 +478,7 @@ Daily mode has **its own archive**, at `data/sp500_daily/`. It is not the 1-minu
 archive queried at a different interval, and it is not gated off.
 
 ```bash
-python scripts/download_daily.py                    # all 503 constituents, full history
+python scripts/download_daily.py                    # the full cohort (constituents + held extras), full history
 python scripts/download_daily.py --tickers AAPL NVDA
 python scripts/download_daily.py --incremental      # only sessions not already stored
 python scripts/download_daily.py --rebuild-manifest # repair the index after an interrupted run

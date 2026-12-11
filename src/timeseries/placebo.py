@@ -36,6 +36,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
+from .features import build_features, finalize_features
 from .forecast import MIN_MATCHES, conditional_forecast
 from . import matching as M
 from . import matrix_profile as MP
@@ -229,8 +230,6 @@ def run_placebo(
     list[PlaceboResult]
         One entry per seed.  Every entry should have ``passed == True``.
     """
-    from .features import build_features, finalize_features
-
     tf = resolve_timeframe(timeframe)
     if horizons is None:
         horizons = tf.horizons

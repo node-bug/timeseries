@@ -33,6 +33,13 @@ later ``--all`` run does not delete it, which the original unconditional
 explicit ``unknown`` sector rather than a blank cell -- see
 :func:`timeseries.store.register_symbols` for why the blank is the worse choice.
 
+The default universe is the **cohort**: the current constituents unioned with
+everything the archive already holds (registry + partitions), via
+:func:`timeseries.store.cohort_symbols`.  So a non-constituent extra fetched
+once with ``--tickers`` keeps syncing on every later default run, and a name
+newly added to the index joins on the run that discovers it.  ``--tickers``
+remains exact -- it fetches only the symbols named.
+
 Why the constituent list is fetched rather than hard-coded
 ---------------------------------------------------------
 A hard-coded ticker list is a snapshot that quietly rots: it goes stale on index
@@ -48,6 +55,7 @@ import argparse
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional, Sequence
 
@@ -63,9 +71,11 @@ from timeseries.store import (  # noqa: E402
     MERGE_POLICY,
     EASTERN,
     PanelStore,
+    cohort_symbols,
     fetch_sp500_constituents,
     register_symbols,
     verify_manifest,
+    yahoo_symbol,
 )
 
 DEFAULT_ROOT = os.path.join(_ROOT, "data", "sp500_panel")
@@ -133,7 +143,7 @@ def _download_batch(symbols: Sequence[str], start: date, end: date, *, log=print
     ``start``/``end`` are Eastern midnight converted to UTC because yfinance
     interprets naive datetimes in the exchange's local time.
     """
-    import yfinance as yf
+    import yfinance as yf  # noqa: PLC0415 - optional [app] extra, probed lazily
 
     start_utc = datetime.combine(start, datetime.min.time(), tzinfo=EASTERN).astimezone(timezone.utc)
     end_utc = datetime.combine(end + timedelta(days=1), datetime.min.time(),
@@ -193,46 +203,87 @@ def _download_batch(symbols: Sequence[str], start: date, end: date, *, log=print
     return out
 
 
+def _fetch_batch(chunk: Sequence[str], start: date, end: date, *,
+                 retries: int = 2, log=print) -> dict[str, pd.DataFrame]:
+    """One batch, with the retry ladder: whole batch, then symbol by symbol.
+
+    Extracted from :func:`_fetch` so batches can run concurrently -- the
+    ladder itself is unchanged (a failed batch is retried, and on the final
+    attempt symbol-by-symbol, so one bad ticker cannot discard the other 24
+    that came back fine).  Empty results are simply absent from the returned
+    dict -- a holiday or a not-yet-listed symbol has no bars, and that is
+    reported as "0 bars", not treated as an error.
+    """
+    got: dict[str, pd.DataFrame] = {}
+    for attempt in range(retries + 1):
+        try:
+            got = _download_batch(chunk, start, end, log=log)
+        except Exception as exc:  # noqa: BLE001 - a batch failure must not abort the run
+            log(f"  batch attempt {attempt + 1} failed: {exc!r}")
+            got = {}
+        if got:
+            break
+        if attempt < retries:
+            time.sleep(1.5 * (attempt + 1))
+
+    if not got and chunk:
+        # Retry one at a time so a single bad symbol does not lose the batch.
+        for sym in chunk:
+            try:
+                one = _download_batch([sym], start, end, log=log)
+            except Exception:  # noqa: BLE001
+                one = {}
+            got.update(one)
+    return got
+
+
 def _fetch(symbols: Sequence[str], start: date, end: date, *,
            batch_size: int = BATCH_SIZE, retries: int = 2,
-           pause: float = 0.4, log=print) -> dict[str, pd.DataFrame]:
+           pause: float = 0.4, log=print, workers: int = 1,
+           on_batch=None) -> dict[str, pd.DataFrame]:
     """Fetch every symbol in ``symbols`` over ``[start, end]``, in batches.
 
-    A failed batch is retried symbol-by-symbol on the final attempt, so one bad
-    ticker cannot discard the other 24 that came back fine.  Empty results are simply
-    absent from the returned dict -- a holiday or a not-yet-listed symbol has no
-    bars, and that is reported as "0 bars", not treated as an error.
+    With ``workers=1`` (the default) this is the original sequential loop.
+    With more, batches download concurrently: Yahoo throttling is per-request
+    rate, and ``yf.download(threads=True)`` already parallelises *within* a
+    batch, so the win is overlapping one batch's network wait with the next
+    batch's -- bounded by ``workers`` so the request rate stays polite.
+    ``on_batch(n, total, got)``, when given, fires per completed batch so the
+    caller can write bars while later batches are still in flight; the
+    returned dict is the union either way.
     """
     frames: dict[str, pd.DataFrame] = {}
     chunks = [list(symbols[i:i + batch_size]) for i in range(0, len(symbols), batch_size)]
-    for n, chunk in enumerate(chunks, 1):
-        got = {}
-        if not chunk:
-            continue
-        for attempt in range(retries + 1):
-            try:
-                got = _download_batch(chunk, start, end, log=log)
-            except Exception as exc:  # noqa: BLE001 - a batch failure must not abort the run
-                log(f"  batch {n}/{len(chunks)} attempt {attempt + 1} failed: {exc!r}")
-                got = {}
-            if got:
-                break
-            if attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
+    total = len(chunks)
 
-        if not got and chunk:
-            # Retry one at a time so a single bad symbol does not lose the batch.
-            for sym in chunk:
-                try:
-                    one = _download_batch([sym], start, end, log=log)
-                except Exception:  # noqa: BLE001
-                    one = {}
-                got.update(one)
-
+    def _report(n: int, chunk: Sequence[str], got: dict) -> None:
         frames.update(got)
-        log(f"  batch {n}/{len(chunks)}: {len(got)}/{len(chunk)} symbols, "
+        log(f"  batch {n}/{total}: {len(got)}/{len(chunk)} symbols, "
             f"{sum(len(f) for f in got.values()):,} bars")
-        time.sleep(pause)
+        if on_batch is not None:
+            on_batch(n, total, got)
+
+    if workers <= 1 or total <= 1:
+        for n, chunk in enumerate(chunks, 1):
+            if not chunk:
+                continue
+            got = _fetch_batch(chunk, start, end, retries=retries, log=log)
+            _report(n, chunk, got)
+            time.sleep(pause)
+        return frames
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_fetch_batch, chunk, start, end, retries=retries, log=log): (n, chunk)
+            for n, chunk in enumerate(chunks, 1) if chunk
+        }
+        for fut, (n, chunk) in futures.items():
+            try:
+                got = fut.result()
+            except Exception as exc:  # noqa: BLE001 - one batch must not abort the run
+                log(f"  batch {n}/{total} failed: {exc!r}")
+                got = {}
+            _report(n, chunk, got)
     return frames
 
 
@@ -256,9 +307,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     ap.add_argument("--root", default=DEFAULT_ROOT, help="archive root directory")
     ap.add_argument("--tickers", nargs="+", default=None,
-                    help="explicit symbols (default: the current S&P 500 constituents)")
+                    help="explicit symbols only (default: the full cohort -- current "
+                         "S&P 500 constituents plus every non-constituent extra "
+                         "already held in the archive)")
     ap.add_argument("--all", action="store_true",
-                    help="download every constituent (the default when --tickers is absent)")
+                    help="download the full cohort (the default when --tickers is absent)")
     ap.add_argument("--days", type=int, default=5,
                     help="days back from today to start (capped by Yahoo's ~8-day limit)")
     ap.add_argument("--start", default=None, help="explicit start date, YYYY-MM-DD")
@@ -266,6 +319,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--incremental", action="store_true",
                     help="only fetch sessions already in the archive are skipped")
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE)
+    ap.add_argument("--workers", type=int, default=1,
+                    help="batches to download concurrently (1 = sequential; "
+                         "higher overlaps network waits but raises the request rate)")
     ap.add_argument("--policy", default=MERGE_POLICY, choices=("flag", "replace", "error"),
                     help="what to do when a re-fetch changes a stored session")
     ap.add_argument("--dry-run", action="store_true", help="print the plan and exit")
@@ -279,9 +335,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(*a, flush=True)
 
     # ---- resolve the universe -------------------------------------------- #
+    # **The default universe is the cohort, not the constituent list.**  A
+    # scrape-only universe silently dropped every non-constituent extra the
+    # archive holds (``BTC-USD``, ``QQQ``, ``CL=F`` ...): each was fetched once
+    # by an explicit ``--tickers`` run, registered, and then never synced
+    # again, so it fell permanently behind the frontier while the sidebar
+    # reported the cohort current.  The cohort -- fresh constituents unioned
+    # with everything already held (registry + partitions), see
+    # :func:`timeseries.store.cohort_symbols` -- keeps the extras current and
+    # admits a newly-added constituent on the run that discovers it.  An
+    # explicit ``--tickers`` stays exact: it means *only* these symbols.
     constituents = None
     if args.tickers:
-        symbols = sorted({str(s).strip().upper() for s in args.tickers})
+        symbols = sorted({yahoo_symbol(s) for s in args.tickers if str(s).strip()})
         log(f"Using {len(symbols)} explicit symbol(s).")
     else:
         try:
@@ -291,10 +357,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             log("Falling back to a 20-name smoke-test list. Pass --tickers to override.")
             symbols = ["AAPL", "MSFT", "NVDA", "AMZN", "META", "GOOGL", "TSLA", "AVGO",
                        "JPM", "JNJ", "V", "PG", "UNH", "MA", "HD", "XOM", "BAC", "PFE"]
+            symbols = cohort_symbols(args.root, symbols)
         else:
-            symbols = constituents["yahoo_symbol"].tolist()
-            log(f"Fetched {len(symbols)} S&P 500 constituents "
-                f"({constituents['sector'].nunique()} sectors).")
+            fresh = constituents["yahoo_symbol"].tolist()
+            symbols = cohort_symbols(args.root, fresh)
+            log(f"Fetched {len(fresh)} S&P 500 constituents "
+                f"({constituents['sector'].nunique()} sectors); "
+                f"syncing the {len(symbols)}-symbol cohort "
+                f"(constituents + held extras).")
 
     # ---- resolve the date range ------------------------------------------ #
     today = datetime.now(tz=EASTERN).date()
@@ -404,18 +474,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if not days:
             continue
         log(f"\nFetching {days[0]}..{days[-1]} ({len(days)} session(s))")
-        frames = _fetch(symbols, min(days), max(days), batch_size=args.batch_size, log=log)
-        if not frames:
-            log("  no bars returned for this range (weekend/holiday, or throttled)")
-            continue
-        # Only symbols that produced bars are candidates for registration: a symbol
-        # absent from `frames` is one Yahoo had nothing for, and recording it would
-        # be a claim the archive does not back up.
-        fetched.update(frames)
-        # One manifest rewrite per batch of sessions, not per ticker: see
-        # `PanelStore.batched_manifest`.
-        with store.batched_manifest():
-            for sym, frame in sorted(frames.items()):
+        # Bars are written **as each batch lands**, not after the whole chunk
+        # has downloaded: with ``--workers > 1`` the next batches are still in
+        # flight while this one hits disk, so fetch and write overlap instead
+        # of serialising.  The manifest stays batched over the chunk (one
+        # rewrite per chunk, flushed on exit including on error), and only
+        # symbols that produced bars are candidates for registration -- a
+        # symbol absent from a batch is one Yahoo had nothing for, and
+        # recording it would be a claim the archive does not back up.
+        chunk_got_any = False
+        _written_syms: set[str] = set()
+
+        def _write_batch(_n, _total, got):
+            nonlocal chunk_got_any
+            if not got:
+                return
+            chunk_got_any = True
+            fetched.update(got)
+            _written_syms.update(got)
+            for sym, frame in sorted(got.items()):
                 frame = frame.copy()
                 frame["ticker"] = sym
                 res = store.write(sym, frame, policy=args.policy)
@@ -426,12 +503,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 totals["rejected"] += res.sessions_rejected
                 totals["bars"] += res.bars_written
                 issues.extend(f"{sym}: {m}" for m in res.issues)
-            if res.fatal:
-                log(f"  {sym}: REJECTED {len(res.fatal)} session(s): {res.fatal[:2]}")
-            if res.sessions_written or res.sessions_unchanged or res.sessions_extended:
-                log(f"  {sym}: +{res.sessions_written} new, "
-                    f"{res.sessions_extended} extended, "
-                    f"{res.sessions_unchanged} unchanged, {res.bars_written:,} bars")
+                if res.fatal:
+                    log(f"  {sym}: REJECTED {len(res.fatal)} session(s): {res.fatal[:2]}")
+                if res.sessions_written or res.sessions_unchanged or res.sessions_extended:
+                    log(f"  {sym}: +{res.sessions_written} new, "
+                        f"{res.sessions_extended} extended, "
+                        f"{res.sessions_unchanged} unchanged, {res.bars_written:,} bars")
+
+        with store.batched_manifest():
+            _all_frames = _fetch(symbols, min(days), max(days), batch_size=args.batch_size,
+                                 log=log, workers=max(1, args.workers), on_batch=_write_batch)
+            # A fetcher that ignores ``on_batch`` (a test double) still gets
+            # its bars written: anything the callback did not handle is
+            # written here, exactly as the pre-streaming loop did.
+            _pending = {s: f for s, f in _all_frames.items() if s not in _written_syms}
+            if _pending:
+                _write_batch(0, 0, _pending)
+        if not chunk_got_any:
+            log("  no bars returned for this range (weekend/holiday, or throttled)")
 
     elapsed = time.time() - t0
     log("\n" + "=" * 62)

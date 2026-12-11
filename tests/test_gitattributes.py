@@ -155,6 +155,29 @@ class TestPlotlyBundlePathIsBinary:
         assert "static/plotly.min.js binary" in rules
 
 
+class TestNoDuplicatedRules:
+    """Every rule stated once.
+
+    The file used to list each binary/text rule two or three times (Git applies
+    the last match per attribute, so the duplicates were harmless but hid which
+    rule was actually in force) and marked every ``*.py``/``*.js`` source
+    executable.  A duplicate is how a stale rule survives an edit: the editor
+    fixes the first copy and the second keeps winning.
+    """
+
+    def test_no_rule_is_stated_twice(self):
+        with open(_GITATTRIBUTES, encoding="utf-8") as fh:
+            rules = [ln.strip() for ln in fh.read().splitlines()
+                     if ln.strip() and not ln.strip().startswith("#")]
+        dupes = sorted({r for r in rules if rules.count(r) > 1})
+        assert not dupes, f"duplicated .gitattributes rules: {dupes}"
+
+    @requires_git
+    @pytest.mark.parametrize("path", ["app.py", "static/app.js", "src/main.py"])
+    def test_sources_are_not_marked_executable(self, path):
+        assert _attr(path, "executable") == "unspecified"
+
+
 class TestCsvStaysText:
     """CSV is text, and must stay text.
 

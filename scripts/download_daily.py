@@ -43,6 +43,13 @@ sector.  Two properties of that file matter and both are enforced by
   back as a *truthy* ``NaN`` and pooled every unlabelled symbol into a fabricated
   "same sector" distribution.
 
+The default universe is the **cohort**: the current constituents unioned with
+everything the archive already holds (registry + partitions), via
+:func:`timeseries.store.cohort_symbols`.  So a non-constituent extra fetched
+once with ``--tickers`` keeps syncing on every later default run, and a name
+newly added to the index joins on the run that discovers it.  ``--tickers``
+remains exact -- it fetches only the symbols named.
+
 A symbol that returned no bars at all is **not** registered: the registry's claim is
 that the archive holds those bars, and a zero-bar result does not support it.
 
@@ -87,6 +94,7 @@ import argparse
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Callable, Optional, Sequence
 
@@ -98,14 +106,16 @@ _SRC = os.path.join(_ROOT, "src")
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from timeseries.fetch import fetch_ticker  # noqa: E402
 from timeseries.store import (  # noqa: E402
     EASTERN,
     MERGE_POLICY,
     PanelStore,
+    cohort_symbols,
     fetch_sp500_constituents,
     register_symbols,
+    session_et,
     verify_manifest,
+    yahoo_symbol,
 )
 from timeseries.timeframes import get_timeframe  # noqa: E402
 
@@ -144,16 +154,26 @@ def log(msg: str) -> None:
 
 
 def _universe(args: argparse.Namespace) -> tuple[list[str], Optional[pd.DataFrame]]:
-    """The symbols to fetch, and the constituent table when it was fetched."""
+    """The symbols to fetch, and the constituent table when it was fetched.
+
+    The default universe is the **cohort** -- the fresh constituents unioned
+    with everything the archive already holds (registry + partitions), via
+    :func:`timeseries.store.cohort_symbols` -- so non-constituent extras
+    (``BTC-USD``, ``QQQ``, ``CL=F`` ...) keep syncing after the explicit run
+    that added them, and a newly-added constituent joins on the run that
+    discovers it.  An explicit ``--tickers`` stays exact.
+    """
     if args.tickers:
-        syms = sorted({s.strip().upper() for s in args.tickers if s.strip()})
+        syms = sorted({yahoo_symbol(s) for s in args.tickers if str(s).strip()})
         if not syms:
             raise SystemExit("--tickers was given but no symbols survived cleaning")
         log(f"universe: {len(syms)} explicit symbol(s)")
         return syms, None
     table = fetch_sp500_constituents()
-    syms = sorted({str(s).strip().upper() for s in table["yahoo_symbol"] if str(s).strip()})
-    log(f"universe: {len(syms)} S&P 500 constituent(s)")
+    fresh = [str(s) for s in table["yahoo_symbol"] if str(s).strip()]
+    syms = cohort_symbols(args.root, fresh)
+    log(f"universe: {len(fresh)} S&P 500 constituent(s); "
+        f"syncing the {len(syms)}-symbol cohort (constituents + held extras)")
     return syms, table
 
 
@@ -165,6 +185,7 @@ def _fetch(
     batch_size: int = BATCH_SIZE,
     pause: float = PAUSE_S,
     on_batch: Optional[Callable[[int, int], None]] = None,
+    workers: int = 1,
 ) -> dict[str, pd.DataFrame]:
     """Daily bars for ``symbols``, batched, with per-batch retry.
 
@@ -177,59 +198,127 @@ def _fetch(
     while every symbol in it is fine -- throttling usually hits the batch
     as a unit.  Retrying symbol-by-symbol salvages the rest instead of
     losing a day of the archive to one bad actor.
+
+    With ``workers > 1`` batches download concurrently (bounded, so the
+    request rate stays polite) and ``on_batch`` fires per completed batch
+    with that batch's frames, so the caller can write while later batches
+    are still in flight.  The two-argument ``on_batch(n, total)`` form is
+    kept for the progress-only callers.
     """
     out: dict[str, pd.DataFrame] = {}
     batches = [list(symbols[i:i + batch_size]) for i in range(0, len(symbols), batch_size)]
-    for n, batch in enumerate(batches, start=1):
+    total = len(batches)
+
+    def _one(batch: Sequence[str]) -> dict[str, pd.DataFrame]:
         got = _fetch_batch(batch, start, end)
         if got is None and len(batch) > 1:
-            log(f"  batch {n}/{len(batches)}: whole batch failed, retrying singly")
+            log("  batch: whole batch failed, retrying singly")
             got = {}
             for sym in batch:
                 one = _fetch_batch([sym], start, end)
                 if one:
                     got.update(one)
+        return got or {}
+
+    def _report(n: int, got: dict[str, pd.DataFrame]) -> None:
         out.update(got)
         if on_batch is not None:
-            on_batch(n, len(batches))
-        if n < len(batches) and pause:
-            time.sleep(pause)
+            try:
+                on_batch(n, total, got)
+            except TypeError:
+                on_batch(n, total)
+
+    if workers <= 1 or total <= 1:
+        for n, batch in enumerate(batches, start=1):
+            _report(n, _one(batch))
+            if n < total and pause:
+                time.sleep(pause)
+        return out
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {
+            pool.submit(_one, batch): n
+            for n, batch in enumerate(batches, start=1) if batch
+        }
+        for fut, n in futures.items():
+            try:
+                got = fut.result()
+            except Exception as exc:  # noqa: BLE001 - one batch must not abort the run
+                log(f"  batch {n}/{total} failed: {exc!r}")
+                got = {}
+            _report(n, got)
+    return out
+
+
+def _download_batch(symbols: Sequence[str], start: date, end: date) -> dict[str, pd.DataFrame]:
+    """One ``yf.download`` call for a batch of symbols, ``{symbol: frame}``.
+
+    The daily twin of ``download_sp500._download_batch``: one batched request
+    (``threads=True``) instead of one ``Ticker.history`` per symbol.  The old
+    loop issued 503 sequential requests for a full build -- slow, and a
+    reliable way to get throttled into empty frames.  ``fetch_ticker`` remains
+    the single-symbol path the app uses; this is the bulk path, and the two
+    agree on the frame shape (lowercase ``timestamp`` + OHLCV + ``ticker``).
+
+    The window is widened by a day at each end and trimmed by ``_slice`` in
+    ``main``: ``yf.download``'s ``end`` is exclusive, and Yahoo stamps daily
+    bars at the Eastern open, so asking for exactly ``[start, end]`` would
+    clip the first session.  Over-asking is free on daily (no retention wall)
+    and the slice restores the caller's window.
+    """
+    import yfinance as yf  # noqa: PLC0415 - optional [app] extra, probed lazily
+
+    start_utc = datetime.combine(start - timedelta(days=1), datetime.min.time(),
+                                 tzinfo=EASTERN).astimezone(timezone.utc)
+    end_utc = datetime.combine(end + timedelta(days=2), datetime.min.time(),
+                               tzinfo=EASTERN).astimezone(timezone.utc)
+    raw = yf.download(
+        list(symbols), start=start_utc, end=end_utc, interval=DAILY.yfinance_interval,
+        group_by="ticker", threads=True, progress=False, auto_adjust=False,
+        actions=False, timeout=60,
+    )
+    out: dict[str, pd.DataFrame] = {}
+    if raw is None or len(raw) == 0:
+        return out
+    cols = raw.columns
+    multi = isinstance(cols, pd.MultiIndex)
+    wanted = ("Open", "High", "Low", "Close")
+    for sym in symbols:
+        try:
+            if multi:
+                if sym not in cols.get_level_values(0):
+                    continue
+                frame = raw[sym].copy()
+            elif len(symbols) == 1:
+                frame = raw.copy()
+            else:
+                continue
+        except KeyError:
+            continue
+        if frame is None or frame.empty or frame.dropna(how="all").empty:
+            continue
+        keep = [c for c in wanted if c in frame.columns]
+        if "Close" not in keep:
+            continue
+        frame = frame[keep].dropna(subset=["Close"])
+        if frame.empty:
+            continue
+        frame = frame.rename(columns={c: c.lower() for c in keep})
+        frame.index = pd.to_datetime(frame.index, utc=True)
+        if frame.index.tz is None:
+            frame.index = frame.index.tz_localize("UTC")
+        frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+        frame["ticker"] = sym
+        out[sym] = frame.reset_index(names="timestamp")
     return out
 
 
 def _fetch_batch(symbols: Sequence[str], start: date, end: date) -> Optional[dict[str, pd.DataFrame]]:
     """One batched attempt.  ``None`` means the whole attempt failed."""
-    # ``fetch_ticker`` treats its span as **exclusive**: it computes
-    # ``start = end - span`` and asks Yahoo for ``(start, end)``.  So the archive's
-    # inclusive window is one day short at each end.
-    #
-    # The tempting fix -- move ``stop`` forward -- is exactly wrong, and measurably so.
-    # Because the span is anchored to ``stop``, pushing ``stop`` out also pushes the
-    # *start* out, and the oldest history is what gets clipped.  Measured on AAPL, with
-    # a fixed span of 36,530 days:
-    #
-    #     stop = end+0d  -> 6285 sessions, first 2001-10-10   <- everything
-    #     stop = end+1d  -> 6284 sessions, first 2001-10-11
-    #     stop = end+2d  -> 6283 sessions, first 2001-10-12
-    #     stop = end+30d -> 6263 sessions, first 2001-11-09   <- a month lost
-    #
-    # So ``stop`` stays exactly on the inclusive end, and the missing days are
-    # recovered by widening the *span* instead, which is free: daily has no retention
-    # wall, so a span beyond the listing is simply ignored by the endpoint.  The
-    # session slice then trims back to the window the caller actually asked for.
-    stop = datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc)
-    # The span, not ``None``: ``None`` resolves to the registry's 25-year default,
-    # which truncates.  See the note at the call site.
-    span = (end - start).days + 2
     for attempt in range(RETRIES):
         last: Optional[Exception] = None
         try:
-            got: dict[str, pd.DataFrame] = {}
-            for sym in symbols:
-                res = fetch_ticker(sym, end=stop, days=span, timeframe=DAILY.key)
-                if res.frame is None or len(res.frame) == 0:
-                    continue
-                got[sym] = res.frame
+            got = _download_batch(symbols, start, end)
             if got:
                 return got
             # An empty result is not an exception; Yahoo simply has nothing
@@ -251,7 +340,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--root", default=DEFAULT_ROOT,
                     help=f"archive root (default: {DEFAULT_ROOT})")
     ap.add_argument("--tickers", nargs="+", default=None,
-                    help="explicit symbols (default: every S&P 500 constituent)")
+                    help="explicit symbols only (default: the full cohort -- current "
+                         "S&P 500 constituents plus every non-constituent extra "
+                         "already held in the archive)")
     ap.add_argument("--days", type=int, default=None,
                     help="how far back to fetch (default: the full listing history)")
     ap.add_argument("--start", default=None, help="explicit start, YYYY-MM-DD")
@@ -260,6 +351,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="fetch only sessions the archive is missing")
     ap.add_argument("--batch-size", type=int, default=BATCH_SIZE,
                     help=f"symbols per request batch (default: {BATCH_SIZE})")
+    ap.add_argument("--workers", type=int, default=1,
+                    help="batches to download concurrently (1 = sequential; "
+                         "higher overlaps network waits but raises the request rate)")
     ap.add_argument("--policy", default=MERGE_POLICY,
                     help=f"flag|replace|error on a fingerprint mismatch (default: {MERGE_POLICY})")
     ap.add_argument("--rebuild-manifest", action="store_true",
@@ -295,13 +389,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif args.days is not None:
         start = end - timedelta(days=args.days)
     else:
-        # **The full listing history, not the registry's 25-year default.**
-        # ``fetch_ticker``'s ``days=None`` resolves to ``DEFAULT_DAILY_DAYS`` = 9,125
-        # (25 years), and that silently truncates.  Measured on AAPL, same stop date:
+        # **The full listing history, not a 25-year default.**
+        # A 25-year span (9,125 days) silently truncates.  Measured on AAPL:
         #
-        #     days=None              ->  6,284 sessions, first 2001-10-11
-        #     days=DEFAULT_DAILY_DAYS->  6,284 sessions, first 2001-10-11
-        #     days=17,000            -> 11,544 sessions, first 1980-12-12
+        #     9,125 days             ->  6,284 sessions, first 2001-10-11
+        #     17,000 days            -> 11,544 sessions, first 1980-12-12
         #
         # So the archive default would have begun 21 years late, and nothing on the
         # page would say so -- the chart would simply look like a shorter history.
@@ -379,23 +471,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         log("nothing to do")
         return 0
 
-    def progress(done: int, total: int) -> None:
-        log(f"  batch {done}/{total}")
-
-    frames = _fetch(symbols, start=start, end=end,
-                    batch_size=args.batch_size, on_batch=progress)
-    log(f"fetched bars for {len(frames)}/{len(symbols)} symbol(s)")
-
     totals = {"written": 0, "extended": 0, "unchanged": 0,
               "revised": 0, "rejected": 0, "bars": 0}
     issues: list[str] = []
-    # One manifest rewrite per run, not per ticker: see `PanelStore.batched_manifest`.
-    # Without it this loop rewrites a ~176MB index 503 times, which is a build that
-    # does not finish rather than a slow one.
-    with store.batched_manifest():
-        for n_done, sym in enumerate(sorted(frames), start=1):
-            frame = frames[sym]
-            # Slice to the requested window: fetch_ticker is asked for
+    written_count = 0
+    _written_syms: set[str] = set()
+
+    def _write_batch(_n: int, _total: int, got: dict) -> None:
+        # Bars are written **as each batch lands**, not after the whole
+        # universe has downloaded: with ``--workers > 1`` later batches are
+        # still in flight while this one hits disk.  The manifest stays
+        # batched over the run (one rewrite, flushed on exit including on
+        # error) -- see `PanelStore.batched_manifest`.
+        nonlocal written_count
+        log(f"  batch {_n}/{_total}")
+        for sym in sorted(got):
+            frame = got[sym]
+            # Slice to the requested window: the batch fetch is asked for
             # everything and the archive should hold only what was asked for,
             # or an incremental run would write the whole history every time.
             sub = _slice(frame, min(todo), max(todo))
@@ -410,14 +502,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             totals["bars"] += res.bars_written
             issues.extend(res.fatal)
             issues.extend(res.errors)
+            written_count += 1
+            _written_syms.add(sym)
             # Per-ticker progress.  The write loop used to report nothing at all,
             # so a run that was slow -- or wedged -- looked identical to one that
             # was working: both printed "fetched bars for 503/503 symbol(s)" and
             # then went silent for minutes with no way to tell the two apart.
-            log(f"  write {n_done}/{len(frames)} {sym}: "
+            log(f"  write {written_count} {sym}: "
                 f"written={res.sessions_written} unchanged={res.sessions_unchanged} "
                 f"revised={res.sessions_revised} "
                 f"({time.monotonic() - started:.0f}s elapsed)")
+
+    # Fetch only the window that will actually be written.  ``todo`` is the
+    # missing sessions plus the recent revision-check days; asking Yahoo for
+    # the full 46-year history on an incremental run downloaded ~475k bars
+    # per 50-symbol batch to keep a handful, and the slice below then threw
+    # the rest away.  A non-incremental run keeps the full-history window.
+    fetch_start = min(todo) if (args.incremental and held) else start
+    with store.batched_manifest():
+        frames = _fetch(symbols, start=fetch_start, end=end,
+                        batch_size=args.batch_size, on_batch=_write_batch,
+                        workers=max(1, args.workers))
+        # A fetcher that ignores ``on_batch`` (a test double, or a future
+        # replacement) still gets its bars written: anything not yet written
+        # is written here, in sorted order, exactly as the pre-streaming
+        # loop did.  ``_write_batch`` is idempotent per symbol only in the
+        # sense that re-writing identical bars is a no-op write -- so track
+        # what it already handled and write only the remainder.
+        _pending = {s: f for s, f in frames.items() if s not in _written_syms}
+        if _pending:
+            _write_batch(0, 0, _pending)
+    log(f"fetched bars for {len(frames)}/{len(symbols)} symbol(s)")
     log(f"sessions written={totals['written']} extended={totals['extended']} "
         f"unchanged={totals['unchanged']} revised={totals['revised']} "
         f"rejected={totals['rejected']} bars={totals['bars']}")
@@ -514,8 +629,6 @@ def _all_tickers_hold(per_ticker: dict, symbols: Sequence[str], day: str) -> boo
 
 def _slice(frame: pd.DataFrame, first: date, last: date) -> Optional[pd.DataFrame]:
     """Rows whose Eastern session falls in ``[first, last]``, or ``None``."""
-    from timeseries.store import session_et
-
     if frame is None or len(frame) == 0:
         return None
     out = frame.copy()
@@ -563,7 +676,9 @@ def _verify_revision_check(store: PanelStore, frames: dict[str, pd.DataFrame]) -
         log("verify-revisions: FAILED -- the daily revision check is not live. "
             "A changed settled day would be silently overwritten.")
     # Restore the partition so the archive is not left holding the probe.
-    stored.to_parquet(path, index=False)
+    from timeseries.store import _write_partition  # noqa: PLC0415 - probe helper
+
+    _write_partition(stored, path)
     store.rebuild_manifest()
     log("verify-revisions: partition restored")
 

@@ -19,6 +19,7 @@ message, which is why it is pinned rather than trusted.
 
 from __future__ import annotations
 
+import inspect
 import re
 
 import numpy as np
@@ -34,6 +35,18 @@ from timeseries.markov import (
     markov_states,
     markov_walk_forward,
     propagate,
+)
+from timeseries.markov_figures import (
+    MARKOV_HISTORY_BARS,
+    MARKOV_STATE_RAMP,
+    _markov_return_label,
+    _markov_states,
+    build_markov_figure,
+    build_markov_matrix_figure,
+    build_markov_strip_figure,
+    build_markov_walk_forward_figure,
+    markov_state_labels,
+    markov_train_bars,
 )
 from timeseries.pipeline import pipeline_from_frame
 
@@ -278,8 +291,7 @@ class TestTheFigures:
         nearly-uniform matrix read as information.
         """
         source = app_source()
-        body = app_block(r"(def build_markov_figure\(.*?)\n(?=def |\n# =)",
-                         "build_markov_figure")
+        body = inspect.getsource(build_markov_figure)
         assert "name=\"forecast\"" in body
         assert "name=\"baseline (stationary)\"" in body
         assert "forecast.baseline" in body
@@ -293,8 +305,7 @@ class TestTheFigures:
         from the run's own state count, so the assertion is that the value is *read*
         rather than written down.
         """
-        body = app_block(r"(def build_markov_walk_forward_figure\(.*?)\n(?=def |\n# =)",
-                         "build_markov_walk_forward_figure")
+        body = inspect.getsource(build_markov_walk_forward_figure)
         assert 'result.get("chance")' in body
         assert "add_hline" in body
         # And the value the app stores is 1 / states, not a literal.
@@ -303,8 +314,7 @@ class TestTheFigures:
         assert 'result["chance"] = 1.0 / float(states)' in render
 
     def test_the_matrix_figure_annotates_probabilities(self):
-        body = app_block(r"(def build_markov_matrix_figure\(.*?)\n(?=def |\n# =)",
-                         "build_markov_matrix_figure")
+        body = inspect.getsource(build_markov_matrix_figure)
         assert "model.probs" in body
         assert "texttemplate" in body
 
@@ -327,17 +337,17 @@ class TestMarkovWiring:
         one insertion that leaves every existing chart's id alone, so the tab is pinned
         last rather than merely near the end.
 
-        **"Pattern WF" is now last, appended after "Markov".**  Appending a new tab
+        **"Pattern" is now last, appended after "Markov".**  Appending a new tab
         at the end is the same free insertion this test exists to protect, so
         "Markov is last" became "Markov sits after every chart that preceded it,
-        with only the appended Pattern WF after it" -- the invariant (nothing was
-        inserted before Markov) is unchanged, and Pattern WF's own test pins it
+        with only the appended Pattern after it" -- the invariant (nothing was
+        inserted before Markov) is unchanged, and Pattern's own test pins it
         last.
         """
         order = app_block(r"TAB_ORDER\s*=\s*\((.*?)\)", "TAB_ORDER")
         names = re.findall(r'"([^"]+)"', order)
-        assert names[-1] == "Pattern WF", names
-        assert names.index("Markov") == names.index("Pattern WF") - 1, names
+        assert names[-1] == "Pattern", names
+        assert names.index("Markov") == names.index("Pattern") - 1, names
         assert names.index("Markov") > names.index("Backtest"), names
 
     def test_the_pinned_forecast_ordering_is_undisturbed(self):
@@ -379,7 +389,10 @@ class TestMarkovWiring:
     def test_the_render_is_delegated_to_a_helper(self):
         source = app_source()
         assert "def render_markov_tab(" in source
-        assert "def build_markov_figure(" in source
+        # The figure builders were extracted to timeseries.markov_figures;
+        # app.py re-exports them under their original names.
+        assert "from timeseries.markov_figures import" in source
+        assert "build_markov_figure," in source
 
     def test_the_guide_has_an_entry(self):
         block = app_block(r'TAB_GUIDE: Dict\[str, str\] = \{(.*?)\n\}', "TAB_GUIDE")
@@ -410,9 +423,7 @@ class TestMarkovWiring:
         assert "markov_train_bars(train_pct, returns.size)" in body
 
     def test_the_share_resolves_to_a_legal_prefix(self):
-        ns = load_app_functions({"markov_train_bars"},
-                                namespace={"MIN_TRAIN_BARS": MIN_TRAIN_BARS})
-        resolve = ns["markov_train_bars"]
+        resolve = markov_train_bars
 
         # Half of 1,000 bars is 500; the floor only bites on a short archive.
         assert resolve(50, 1000) == 500
@@ -460,11 +471,8 @@ class TestTheTabRenders:
         import streamlit as st
 
         ns = load_app_functions(
-            {"render_markov_tab", "build_markov_figure", "build_markov_matrix_figure",
-             "build_markov_walk_forward_figure", "build_markov_strip_figure",
-             "_markov_states", "markov_state_labels", "guide",
-             "hint", "hint_html", "chart_config", "state_key", "fill_tokens",
-             "markov_train_bars", "_markov_return_label"},
+            {"render_markov_tab", "guide",
+             "hint", "hint_html", "chart_config", "state_key", "fill_tokens"},
             namespace={
                 "st": st,
                 "go": go,
@@ -477,10 +485,10 @@ class TestTheTabRenders:
                 "MARKOV_STATES": DEFAULT_STATES,
                 "MIN_TRAIN_BARS": MIN_TRAIN_BARS,
                 "MARKOV_TRAIN_PCT_DEFAULT": 50,
-                "MARKOV_HISTORY_BARS": 400,
+                "MARKOV_HISTORY_BARS": MARKOV_HISTORY_BARS,
                 "MARKOV_RUN_KEY": "markov_run",
                 "MARKOV_SIGNATURE_KEY": "markov_signature",
-                "MARKOV_STATE_RAMP": ["#000000"] * 12,
+                "MARKOV_STATE_RAMP": MARKOV_STATE_RAMP,
                 "TAB_GUIDE": {},
                 "HELP_ICON": "?",
                 "PIPE_LENGTH_FOR_HELP": [60],
@@ -495,6 +503,14 @@ class TestTheTabRenders:
                 "stamp_label": lambda *a, **k: "",
                 "px": __import__("plotly.express", fromlist=["x"]),
                 "html": __import__("html"),
+                "build_markov_figure": build_markov_figure,
+                "build_markov_matrix_figure": build_markov_matrix_figure,
+                "build_markov_walk_forward_figure": build_markov_walk_forward_figure,
+                "build_markov_strip_figure": build_markov_strip_figure,
+                "_markov_states": _markov_states,
+                "markov_state_labels": markov_state_labels,
+                "markov_train_bars": markov_train_bars,
+                "_markov_return_label": _markov_return_label,
             },
         )
         render = ns["render_markov_tab"]

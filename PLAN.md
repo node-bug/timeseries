@@ -2467,3 +2467,102 @@ Daily axes print dates; intraday keeps the clock. Verified on the live daily arc
 clean at `1d` and `1m`. Intraday output is unchanged, including the `fetch.py` summary
 line — asserted rather than assumed, per §BZ's argument that a daily feature can
 always prove itself by breaking the old path quietly.
+
+# PART VIII — DATA LAYER REVIEW (download / store / refresh)
+
+A review of how bars are downloaded, stored and refreshed, measured against
+the live archives rather than read off the code. Two defects were live in the
+data itself, not merely latent in the code.
+
+## CH1. CRITICAL — the partition walker hid whole tickers' histories
+
+`_iter_partition_files` yielded a ticker's flat `bars.parquet` and then
+`continue`d past its `date=` directories, on the assumption that a ticker
+lives in exactly one layout. Measured on disk: `sp500_panel/ticker=AAPL`
+holds a flat file (165 bars, 1 session) beside 58 `date=` partitions
+(~21,000 bars), and 246 tickers in `sp500_daily` hold the reverse (a daily
+flat file plus ~6 intraday partitions each, 1,472 files). Every reader —
+`load`, `sessions`, `verify_manifest`, `rebuild_manifest` — agreed to ignore
+the nested half, so AAPL loaded as 165 rows / 1 session and the manifest
+check reported the archive consistent. The walker now yields both layouts;
+`scan_partitions` de-duplicates on `(ticker, timestamp)` and normalises
+`session` to one string dtype (the flat file carried Timestamps, the
+partitions strings — concatenated, comparisons raised). `rebuild_manifest`
+indexes the flat file's sessions and appends nested rows only for sessions
+the flat file does not cover, so a daily rebuild still describes daily bars.
+
+## CH2. CRITICAL — the sidebar Sync button never ran a sync
+
+`render_archive_sync`'s fragment defined the progress callback and stopped:
+the button set `archive_sync_result_running` and nothing called
+`timeseries.sync.run_sync`, cleared the flag, or stored a result. The sidebar
+sat on "Syncing…" forever. `run_sync` itself was well tested; the wiring was
+not. The fragment now calls `run_sync(panel_root_for(), timeframe=...)`,
+stores the result, clears the flag in a `finally`, and clears the cached
+panel search on success.
+
+## CH3. The manifest outgrew CSV
+
+The daily manifest is one row per bar: 4,224,375 rows, 553 MB as CSV. Every
+flush rewrote it whole (~5 s), and the sidebar's bar total re-parsed it on
+every rerun. It is now `manifest.parquet` (zstd, typed timestamps): 168 MB
+on disk, single-column reads in milliseconds. `read_manifest` prefers
+Parquet and falls back to a legacy `manifest.csv`; the first flush after the
+upgrade writes Parquet and removes the CSV, so existing archives migrate
+without a rebuild. Both live archives were migrated and verify consistent.
+
+## CH4. Daily downloads were 503 sequential requests
+
+`download_daily._fetch_batch` looped `fetch_ticker` per symbol. It now makes
+one `yf.download(..., threads=True)` call per batch — the same shape as
+`download_sp500._download_batch` — with the existing per-symbol fallback when
+a whole batch fails. `fetch_ticker` remains the single-symbol path the app
+uses.
+
+## CH5. Writes were not guarded against the wrong resolution
+
+`PanelStore.write` chose the on-disk layout from `timeframe` alone, so a
+caller forgetting it (default: 1-minute) filed minute bars into the daily
+layout — the origin of CH1's stray partitions. `write` now rejects a frame
+whose bars-per-session grossly contradicts the stated resolution (daily
+expects exactly 1; a multi-session intraday frame is never 1 everywhere),
+and `fetch_ticker_cached` passes the resolved `tf.key` — not the raw
+argument — to `panel_root_for`.
+
+## CH6. Parquet writes were unpinned; volume handling was inconsistent
+
+Partition writes used pandas defaults, which drifted across versions: the
+live panel archive held seven distinct schemas for one layout (`ms` vs `us`
+timestamps, `session` as string vs timestamp, `volume` in 179 of 500 sampled
+partitions). Writes now go through `_write_partition` (zstd level 3,
+dictionary encoding, statistics, millisecond timestamps). `volume` is
+preserved when present — the minute downloader fetches it, `fetch_ticker`
+drops it — instead of being silently discarded by whichever writer ran last;
+it remains unfingerprinted and unused by matching, per §B.
+
+## CH7. Concurrent writers could lose each other's manifest rows
+
+A flush is read-modify-write over the whole index. The sidebar sync
+subprocess, an app fetch write, and a cron run racing it each merged against
+a stale cached copy, and the last replace dropped the others' rows (bars
+survived; the index drifted). Flushes now run under an advisory
+`fcntl.flock` on `<root>/.manifest.lock` and re-read the manifest under the
+lock; the wait is bounded at 30 s and degrades to unlocked with a warning
+rather than wedging a sync.
+
+## CH8. Refresh cadence was manual-only
+
+The 1-minute archive is a one-way ratchet against Yahoo's ~30-day window;
+the only triggers were the (broken, CH2) button and a cron line in the
+README. `scripts/launchd/com.timeseries.sync.plist` now provides a
+ready-to-install weekday 17:30 job running both downloaders
+`--incremental`; the README documents the asymmetric cadence (daily sync is
+a deadline for 1-minute, a convenience for daily). The unread legacy CSV
+archives (`data/qqq_1min_*.csv`, `data/sp500/`) were removed; nothing read
+them.
+
+### Status
+
+Full suite green (1,095 passed). Live archives verified after migration:
+panel 29,881 partitions consistent, daily 4,224,375 rows consistent, AAPL
+panel loads 21,206 rows / 58 sessions (was 165 / 1).

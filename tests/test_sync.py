@@ -51,11 +51,31 @@ class TestParseProgress:
             21,
         )
 
+    def test_the_daily_batch_line_yields_done_and_total(self):
+        # ``download_daily`` logs a bare ``batch N/M`` (its write callback adds
+        # nothing after the counts), unlike the minute downloader's
+        # ``batch N/M: X/Y symbols, ...``.  Requiring the ``symbols`` tail froze
+        # the Scan/sidebar bar for an entire daily sync -- "batch 5 of 22" that
+        # never moved while bars were landing.
+        assert sync.parse_progress("  batch 5/11") == ("batch", 5, 11)
+        assert sync.parse_progress("  batch 5/22") == ("batch", 5, 22)
+
+    def test_a_failed_batch_line_still_counts_as_done(self):
+        # A batch that raised is reported and skipped by the downloader, so it
+        # is done for progress purposes: not counting it would strand the bar
+        # short of 100% on a run that otherwise completed.
+        assert sync.parse_progress("  batch 5/11 failed: RuntimeError('boom')") == (
+            "batch",
+            5,
+            11,
+        )
+
     @pytest.mark.parametrize(
         "line,name,value",
         [
             ("  bars written      920,611", "bars_written", 920611),
             ("  sessions written  2,515", "sessions_written", 2515),
+            ("  sessions extended 503   (still accumulating; bars merged)", "sessions_extended", 503),
             ("  sessions revised  0   (content changed; stored copy kept)", "sessions_revised", 0),
             ("  sessions rejected 3   (failed the quality gate)", "sessions_rejected", 3),
         ],
@@ -67,6 +87,31 @@ class TestParseProgress:
 
     def test_elapsed_is_parsed_as_a_float(self):
         assert sync.parse_progress("Done in 108.2s") == ("elapsed", 108.2)
+
+    def test_the_daily_one_line_summary_yields_all_four_counters(self):
+        # ``download_daily`` prints one ``key=value`` line where the minute
+        # downloader prints a padded block.  Without this shape every daily
+        # counter stayed zero, so a catch-up that wrote 9,702 bars reported
+        # "already up to date" -- the bars landed, but nothing said so.
+        line = ("sessions written=9702 extended=0 unchanged=95 "
+                "revised=0 rejected=0 bars=9702")
+        assert sync.parse_progress(line) == ("stats", {
+            "sessions_written": 9702,
+            "sessions_extended": 0,
+            "sessions_revised": 0,
+            "sessions_rejected": 0,
+            "bars_written": 9702,
+        })
+
+    def test_the_daily_summary_tolerates_thousands_separators(self):
+        line = ("sessions written=1,234 extended=0 unchanged=0 "
+                "revised=5 rejected=2 bars=12,340")
+        kind, stats = sync.parse_progress(line)
+        assert kind == "stats"
+        assert stats["sessions_written"] == 1234
+        assert stats["bars_written"] == 12340
+        assert stats["sessions_revised"] == 5
+        assert stats["sessions_rejected"] == 2
 
     @pytest.mark.parametrize(
         "line",
@@ -145,6 +190,48 @@ def _write_cohort(root, per_ticker, bars=390):
                     "first_bar": str(idx[0]), "last_bar": str(idx[-1]), "n_revisions": 0,
                 }
             )
+    if rows:
+        pd.DataFrame(rows).to_csv(os.path.join(root, "manifest.csv"), index=False)
+    return root
+
+
+def _write_bars(root, per_ticker_last):
+    """Create an intraday archive whose newest bar per ticker is given.
+
+    ``per_ticker_last`` maps a symbol to the UTC timestamp its newest
+    partition ends at; the partition holds that bar plus the one before
+    it, under the Eastern session of the last bar.  This is the fixture
+    ``needs_sync``'s timestamp comparisons need: ``_write_cohort`` stamps
+    every partition with the same September index, which cannot express
+    "synced at 09:35 today".
+    """
+    import pandas as pd
+
+    from timeseries.store import session_et
+
+    os.makedirs(root, exist_ok=True)
+    rows = []
+    for sym, last in per_ticker_last.items():
+        last = pd.Timestamp(last)
+        idx = pd.DatetimeIndex([last - pd.Timedelta(minutes=1), last])
+        day = str(session_et(idx[-1:])[0].date())
+        part = os.path.join(root, "ticker={}".format(sym), "date={}".format(day))
+        os.makedirs(part, exist_ok=True)
+        pd.DataFrame(
+            {
+                "timestamp": idx,
+                "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+                "session": day,
+                "ticker": sym,
+            }
+        ).to_parquet(os.path.join(part, "bars.parquet"))
+        rows.append(
+            {
+                "ticker": sym, "session": day, "bars": len(idx),
+                "fingerprint": "x", "observed_fingerprint": "x",
+                "first_bar": str(idx[0]), "last_bar": str(idx[-1]), "n_revisions": 0,
+            }
+        )
     if rows:
         pd.DataFrame(rows).to_csv(os.path.join(root, "manifest.csv"), index=False)
     return root
@@ -278,6 +365,169 @@ class TestArchiveStatusCohort:
         assert st["frontier"].date() == datetime(2026, 10, 2).date()
         assert st["at_frontier"] == 1
         assert st["behind_frontier"] == 0
+
+    def test_a_non_constituent_extra_counts_towards_the_frontier(self, tmp_path):
+        # Extras are cohort members: a stale BTC-USD is *behind*, named as
+        # such, rather than invisible because no constituent list names it.
+        root = str(tmp_path / "panel")
+        cohort = {sym: ["2026-10-02", "2026-10-09"] for sym in
+                  ["A{}".format(i) for i in range(5)]}
+        cohort["BTC-USD"] = ["2026-10-02"]
+        _write_cohort(root, cohort)
+        st = sync.archive_status(root, today=datetime(2026, 10, 12, 12, 0, tzinfo=EASTERN))
+        assert st["cohort"] == 6
+        assert st["behind_frontier"] == 1
+        assert st["lagging_tickers"] == ["BTC-USD"]
+
+    def test_a_registered_symbol_with_no_bars_is_behind_not_absent(self, tmp_path):
+        # In the registry, nothing readable on disk: still the sync's
+        # responsibility, so it counts as behind instead of vanishing from
+        # the denominator and flattering the coverage number.
+        root = str(tmp_path / "panel")
+        cohort = {sym: ["2026-10-02", "2026-10-09"] for sym in
+                  ["A{}".format(i) for i in range(5)]}
+        _write_cohort(root, cohort)
+        from timeseries.store import register_symbols
+        register_symbols(root, ["GHOST"])
+        st = sync.archive_status(root, today=datetime(2026, 10, 12, 12, 0, tzinfo=EASTERN))
+        assert st["cohort"] == 6
+        assert st["behind_frontier"] == 1
+        assert st["lagging_tickers"] == ["GHOST"]
+
+    def test_duplicate_class_share_spellings_are_one_cohort_member(self, tmp_path):
+        # ``BRK-B`` current, its ``BRK.B`` duplicate stale: one instrument,
+        # current -- not one at the frontier and one permanently behind.
+        root = str(tmp_path / "panel")
+        cohort = {sym: ["2026-10-02", "2026-10-09"] for sym in
+                  ["A{}".format(i) for i in range(5)]}
+        cohort["BRK-B"] = ["2026-10-02", "2026-10-09"]
+        cohort["BRK.B"] = ["2026-10-02"]
+        _write_cohort(root, cohort)
+        st = sync.archive_status(root, today=datetime(2026, 10, 12, 12, 0, tzinfo=EASTERN))
+        assert st["cohort"] == 6
+        assert st["behind_frontier"] == 0
+        assert st["lagging_tickers"] == []
+
+
+class TestLatestAvailableBar:
+    """``latest_available_bar``: the newest bar Yahoo could serve right now.
+
+    The freshness target ``needs_sync`` compares against.  Intraday it is
+    the last completed minute (or the final bar after the close); daily it
+    is today's open-stamped bar once the session has opened.  Weekends and
+    pre-open mornings belong to the previous weekday.
+    """
+
+    def test_mid_session_intraday_is_the_last_completed_minute(self):
+        # Friday 10:00:30 ET -> the 09:59 bar is the last completed minute.
+        got = sync.latest_available_bar(
+            timeframe="1m", now=datetime(2026, 10, 9, 10, 0, 30, tzinfo=EASTERN))
+        assert str(got) == "2026-10-09 13:59:00+00:00"
+
+    def test_after_the_close_intraday_is_the_final_bar(self):
+        got = sync.latest_available_bar(
+            timeframe="1m", now=datetime(2026, 10, 9, 16, 30, tzinfo=EASTERN))
+        assert str(got) == "2026-10-09 19:59:00+00:00"   # 15:59 ET
+
+    def test_before_the_open_is_the_previous_weekdays_final_bar(self):
+        got = sync.latest_available_bar(
+            timeframe="1m", now=datetime(2026, 10, 12, 8, 0, tzinfo=EASTERN))
+        assert str(got) == "2026-10-09 19:59:00+00:00"   # Friday 15:59 ET
+
+    def test_on_a_weekend_is_the_previous_weekdays_bar(self):
+        got = sync.latest_available_bar(
+            timeframe="1m", now=datetime(2026, 10, 10, 12, 0, tzinfo=EASTERN))
+        assert str(got) == "2026-10-09 19:59:00+00:00"
+
+    def test_daily_mid_session_is_todays_bar(self):
+        # Yahoo publishes today's daily bar during the session, stamped at
+        # the 09:30 open -- so mid-session the target is today, not yesterday.
+        got = sync.latest_available_bar(
+            timeframe="1d", now=datetime(2026, 10, 12, 10, 0, tzinfo=EASTERN))
+        assert str(got) == "2026-10-12 13:30:00+00:00"
+
+    def test_daily_before_the_open_is_the_previous_weekdays_bar(self):
+        got = sync.latest_available_bar(
+            timeframe="1d", now=datetime(2026, 10, 12, 8, 0, tzinfo=EASTERN))
+        assert str(got) == "2026-10-09 13:30:00+00:00"
+
+
+class TestNeedsSync:
+    """``needs_sync``: is the archive behind the latest available bar?
+
+    It compares **bar timestamps**, not session dates: the cohort frontier
+    (mode of per-ticker newest bars) against ``latest_available_bar``.  A
+    date check called an archive synced at 09:35 "current" all day, so a
+    15:00 scan scored a tape five hours stale -- the failure these cover.
+    """
+
+    def test_a_missing_archive_needs_sync(self, tmp_path):
+        assert sync.needs_sync(str(tmp_path / "nope")) is True
+
+    def test_an_empty_archive_needs_sync(self, tmp_path):
+        root = str(tmp_path / "panel")
+        os.makedirs(root)
+        assert sync.needs_sync(root) is True
+
+    def test_an_archive_at_the_latest_bar_does_not_need_sync(self, tmp_path):
+        # Friday after the close, newest bar = Friday's final bar (15:59 ET).
+        root = str(tmp_path / "panel")
+        _write_bars(root, {"A": "2026-10-09 19:59:00+00:00"})
+        assert sync.needs_sync(
+            root, timeframe="1m",
+            now=datetime(2026, 10, 9, 16, 30, tzinfo=EASTERN)) is False
+
+    def test_a_partial_today_needs_sync_intraday(self, tmp_path):
+        # Synced at 09:35 ET today (13:35 UTC), checked at 15:00 ET: the
+        # session *date* is current, the tape is five hours stale.  This is
+        # the case a date check cannot see.
+        root = str(tmp_path / "panel")
+        _write_bars(root, {"A": "2026-10-09 13:35:00+00:00"})
+        assert sync.needs_sync(
+            root, timeframe="1m",
+            now=datetime(2026, 10, 9, 15, 0, tzinfo=EASTERN)) is True
+
+    def test_a_tape_ending_yesterday_needs_sync_intraday(self, tmp_path):
+        root = str(tmp_path / "panel")
+        _write_bars(root, {"A": "2026-10-08 19:59:00+00:00"})   # Thursday close
+        assert sync.needs_sync(
+            root, timeframe="1m",
+            now=datetime(2026, 10, 9, 10, 0, tzinfo=EASTERN)) is True
+
+    def test_a_daily_tape_without_today_needs_sync_mid_session(self, tmp_path):
+        # Daily bars are stamped at the open, so a tape ending yesterday is
+        # one bar behind by 10:00 today -- Yahoo already serves today's bar.
+        root = str(tmp_path / "panel")
+        _write_bars(root, {"A": "2026-10-09 13:30:00+00:00"})   # Friday open
+        assert sync.needs_sync(
+            root, timeframe="1d",
+            now=datetime(2026, 10, 12, 10, 0, tzinfo=EASTERN)) is True
+
+    def test_a_daily_tape_at_today_does_not_need_sync(self, tmp_path):
+        root = str(tmp_path / "panel")
+        _write_bars(root, {"A": "2026-10-12 13:30:00+00:00"})   # Monday open
+        assert sync.needs_sync(
+            root, timeframe="1d",
+            now=datetime(2026, 10, 12, 10, 0, tzinfo=EASTERN)) is False
+
+    def test_the_frontier_is_the_mode_not_the_maximum(self, tmp_path):
+        # Ten tickers at Thursday's close, one 24/7 instrument at Friday's:
+        # the union maximum is current, the cohort is a session behind, and
+        # it is the cohort that decides -- the same trap archive_status
+        # documents.  (Checked Friday mid-session, when the latest bar is
+        # Friday's, so the cohort genuinely lags it.)
+        root = str(tmp_path / "panel")
+        per_ticker = {"A{}".format(i): "2026-10-08 19:59:00+00:00"
+                      for i in range(10)}
+        per_ticker["BTC-USD"] = "2026-10-09 19:59:00+00:00"
+        _write_bars(root, per_ticker)
+        assert sync.needs_sync(
+            root, timeframe="1m",
+            now=datetime(2026, 10, 9, 15, 0, tzinfo=EASTERN)) is True
+        # ...and on Thursday after the close the cohort is at the latest bar.
+        assert sync.needs_sync(
+            root, timeframe="1m",
+            now=datetime(2026, 10, 8, 16, 30, tzinfo=EASTERN)) is False
 
 
 class TestArchiveIntegrity:
@@ -420,6 +670,15 @@ class TestSummary:
         s = res.summary()
         assert "920,611" in s and "2,515" in s
 
+    def test_an_intraday_run_that_only_extended_sessions_does_not_say_zero_sessions(self):
+        # Re-syncing while today is still trading extends today's sessions
+        # instead of writing new ones, so sessions_written is 0 while bars
+        # plainly landed -- "32,131 new bars across 0 sessions" was the bug.
+        res = sync.SyncResult(ok=True, bars_written=32131, sessions_written=0,
+                              sessions_extended=503, elapsed_s=195)
+        s = res.summary()
+        assert "32,131" in s and "503" in s and "0 sessions" not in s
+
     def test_a_failed_run_leads_with_the_error(self):
         res = sync.SyncResult(ok=False, error="timed out after 900s")
         assert res.summary() == "timed out after 900s"
@@ -448,6 +707,7 @@ def fake_downloader(tmp_path, monkeypatch):
             sys.stdout.write("=============================================\\n")
             sys.stdout.write("Done in 7.5s\\n")
             sys.stdout.write("  sessions written  503\\n")
+            sys.stdout.write("  sessions extended 7   (still accumulating; bars merged)\\n")
             sys.stdout.write("  sessions revised  1\\n")
             sys.stdout.write("  sessions rejected 2\\n")
             sys.stdout.write("  bars written      92,371\\n")
@@ -474,8 +734,7 @@ def fake_daily_downloader(tmp_path, monkeypatch):
             sys.stdout.write("incremental: 3 session(s) held\\n")
             sys.stdout.write("  batch 1/1: 50/50 symbols\\n")
             sys.stdout.write("Done in 4.0s\\n")
-            sys.stdout.write("  sessions written  503\\n")
-            sys.stdout.write("  bars written      1,000\\n")
+            sys.stdout.write("sessions written=503 extended=0 unchanged=0 revised=1 rejected=2 bars=1000\\n")
             """
         )
     )
@@ -584,10 +843,25 @@ class TestRunSync:
         assert res.ok is True
         assert res.bars_written == 92371
         assert res.sessions_written == 503
+        assert res.sessions_extended == 7
         assert res.sessions_revised == 1
         assert res.sessions_rejected == 2
         assert res.elapsed_s == pytest.approx(7.5)
         assert res.batches_done == 2 and res.batches_total == 2
+
+    def test_daily_counters_are_read_out_of_the_one_line_summary(
+            self, fake_daily_downloader):
+        # The daily downloader's summary is one ``key=value`` line, not the
+        # minute downloader's padded block.  Unparsed, every counter stayed
+        # zero and a 9,702-bar catch-up reported "already up to date".
+        res = sync.run_sync("unused-root", python_exe=sys.executable,
+                            timeframe="1d")
+        assert res.ok is True
+        assert res.bars_written == 1000
+        assert res.sessions_written == 503
+        assert res.sessions_extended == 0
+        assert res.sessions_revised == 1
+        assert res.sessions_rejected == 2
 
     def test_incremental_is_always_passed_so_the_button_is_idempotent(self, fake_downloader, tmp_path):
         # This is what makes the button safe as an unconditional daily step: without
@@ -627,6 +901,49 @@ class TestRunSync:
         expected = datetime.now(tz=EASTERN).date() - timedelta(days=sync.DEFAULT_LOOKBACK_DAYS)
         assert requested == expected
 
+    def test_a_consistent_manifest_is_not_rebuilt_after_a_sync(
+            self, fake_downloader, tmp_path, monkeypatch):
+        # The downloader flushes its batched manifest on exit and verifies it
+        # before returning, so a successful run leaves a consistent index.
+        # Rebuilding it anyway re-reads every partition to recompute
+        # fingerprints the flush just wrote -- measured at 134s of a 160s
+        # two-ticker sync on the daily archive, which is why a Scan-triggered
+        # update looked like it had done nothing: the bars landed in the
+        # first ~20s and the tab then sat silent through the rebuild.
+        root = tmp_path / "panel"
+        _write_panel(str(root), ["2026-10-01"])
+        rebuilt = []
+        monkeypatch.setattr(
+            sync.PanelStore, "rebuild_manifest",
+            lambda self: rebuilt.append(self.root) or {"rebuilt": 0, "dropped": []})
+        res = sync.run_sync(str(root), python_exe=sys.executable)
+        assert res.ok is True
+        assert rebuilt == [], "a consistent manifest must not be rebuilt"
+
+    def test_a_drifted_manifest_is_rebuilt_after_a_sync(
+            self, fake_downloader, tmp_path, monkeypatch):
+        # The repair still happens when it is needed: an interrupted earlier
+        # run can leave partitions the manifest does not index, and a
+        # button-driven sync must not leave that drift behind.
+        root = tmp_path / "panel"
+        _write_panel(str(root), ["2026-10-01"])
+        # A partition on disk with no manifest row: drift by construction.
+        extra = root / "ticker=ZZZ" / "date=2026-10-02"
+        extra.mkdir(parents=True)
+        import pandas as pd
+        idx = pd.date_range("2026-09-01 13:30", periods=390, freq="1min", tz="UTC")
+        pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 1.0, "low": 1.0,
+            "close": 1.0, "session": "2026-10-02", "ticker": "ZZZ",
+        }).to_parquet(extra / "bars.parquet")
+        rebuilt = []
+        monkeypatch.setattr(
+            sync.PanelStore, "rebuild_manifest",
+            lambda self: rebuilt.append(self.root) or {"rebuilt": 0, "dropped": []})
+        res = sync.run_sync(str(root), python_exe=sys.executable)
+        assert res.ok is True
+        assert rebuilt == [str(root)], "a drifted manifest must be rebuilt"
+
     def test_a_nonzero_exit_is_reported_as_a_failure(self, tmp_path, monkeypatch):
         stub = tmp_path / "boom.py"
         stub.write_text("import sys; sys.stdout.write('boom\\n'); sys.exit(3)")
@@ -646,14 +963,50 @@ class TestRunSync:
 
     def test_progress_is_reported_to_the_callback_as_it_arrives(self, fake_downloader):
         seen = []
-        sync.run_sync("unused-root", on_progress=lambda d, t, l: seen.append((d, t)), python_exe=sys.executable)
+        sync.run_sync("unused-root", on_progress=lambda d, t, line: seen.append((d, t)), python_exe=sys.executable)
         assert (1, 2) in seen and (2, 2) in seen
+
+    def test_batch_progress_accumulates_across_date_chunks(
+            self, tmp_path, monkeypatch):
+        # The minute downloader numbers batches per ~7-day date chunk, so a
+        # 29-day lookback prints ``batch 1/22 … 22/22`` four times.  Reporting
+        # the raw last line sawtoothed the UI bar back to 1/22 at every chunk
+        # boundary -- "batch 5 of 22" appearing again and again mid-download.
+        # The pump must bank each finished chunk so progress is monotonic.
+        stub = tmp_path / "fake_chunked.py"
+        lines = []
+        for chunk in range(2):
+            lines.append(
+                "Fetching 2026-11-{:02d}..2026-11-{:02d} (5 session(s))".format(
+                    1 + chunk * 7, 5 + chunk * 7))
+            for n in (1, 2):
+                lines.append(
+                    "  batch {}/2: 25/25 symbols, 1,000 bars".format(n))
+        lines += ["Done in 3.0s", "  bars written      4,000",
+                  "  sessions written  10"]
+        stub.write_text(
+            "import sys\n" + "".join(
+                "sys.stdout.write({!r} + '\\n')\n".format(line) for line in lines))
+        monkeypatch.setattr(sync, "stock_script_path", lambda: str(stub))
+
+        seen = []
+        res = sync.run_sync(
+            "unused-root",
+            on_progress=lambda d, t, line: seen.append((d, t)),
+            python_exe=sys.executable)
+        assert res.ok is True
+        assert res.batches_done == 4 and res.batches_total == 4
+        batch_seen = [(d, t) for d, t in seen if t]
+        assert batch_seen[0] == (1, 2)
+        assert batch_seen[-1] == (4, 4)
+        dones = [d for d, _t in batch_seen]
+        assert dones == sorted(dones), "progress must never go backwards"
 
     def test_a_failing_callback_does_not_kill_the_sync(self, fake_downloader):
         # The callback renders UI.  An exception in it must not abort a download that
         # is 90 seconds in and has already stored most of its bars.
 
-        def bad(d, t, l):
+        def bad(d, t, line):
             raise RuntimeError("boom")
 
         res = sync.run_sync("unused-root", on_progress=bad, python_exe=sys.executable)
@@ -666,7 +1019,7 @@ class TestRunSync:
         # present as a frozen progress bar with no diagnostic anywhere.
         import logging
 
-        def bad(d, t, l):
+        def bad(d, t, line):
             raise RuntimeError("boom")
 
         with caplog.at_level(logging.WARNING, logger="timeseries.sync"):
@@ -679,6 +1032,83 @@ class TestRunSync:
             % [r.message for r in caplog.records]
         )
 
+    def test_the_pump_thread_inherits_the_callers_script_run_context(
+        self, fake_downloader
+    ):
+        # The callback renders a Streamlit progress bar, and elements enqueue
+        # through the *calling* thread's script-run context.  ``run_sync``
+        # invokes the callback from its pump thread, which starts with no
+        # context at all -- every update raised ``NoSessionContext`` and the
+        # bar sat frozen while the sync ran fine underneath.  The pump must
+        # be attached to the caller's context before it starts, the same
+        # pattern Streamlit's own spinner uses for its timer thread.
+        import threading  # noqa: PLC0415 - test-local thread plumbing
+
+        pytest.importorskip("streamlit")
+        from streamlit.runtime.scriptrunner_utils.script_run_context import (  # noqa: PLC0415
+            SCRIPT_RUN_CONTEXT_ATTR_NAME,
+            FragmentThreadState,
+            _thread_state,
+            get_script_run_ctx,
+        )
+
+        sentinel_ctx = object()
+        seen_ctx = []
+
+        def probe(d, t, line):
+            seen_ctx.append(get_script_run_ctx(suppress_warning=True))
+
+        # Seed the caller (this test thread) the way ScriptRunner does: a
+        # context attribute plus an initialized ThreadState.  Both are
+        # restored afterwards so no fake context leaks into other tests.
+        main = threading.current_thread()
+        had_ctx = hasattr(main, SCRIPT_RUN_CONTEXT_ATTR_NAME)
+        prev_ctx = getattr(main, SCRIPT_RUN_CONTEXT_ATTR_NAME, None)
+        setattr(main, SCRIPT_RUN_CONTEXT_ATTR_NAME, sentinel_ctx)
+        token = _thread_state.set(FragmentThreadState(fragment_id="test-frag"))
+        try:
+            res = sync.run_sync(
+                "unused-root", on_progress=probe, python_exe=sys.executable
+            )
+        finally:
+            _thread_state.reset(token)
+            if had_ctx:
+                setattr(main, SCRIPT_RUN_CONTEXT_ATTR_NAME, prev_ctx)
+            else:
+                delattr(main, SCRIPT_RUN_CONTEXT_ATTR_NAME)
+        assert res.ok is True
+        assert seen_ctx, "the callback never ran"
+        assert all(ctx is sentinel_ctx for ctx in seen_ctx), (
+            "the pump thread ran without the caller's script-run context; "
+            "Streamlit element updates from it raise NoSessionContext"
+        )
+
+    def test_a_missing_streamlit_does_not_block_the_sync(
+        self, fake_downloader, monkeypatch
+    ):
+        # Streamlit is an optional [app] extra: a core-only install has no
+        # ``streamlit.runtime.scriptrunner`` to attach from.  The attach is
+        # best-effort progress plumbing, so its absence must degrade to the
+        # old behaviour (callback still invoked, sync still completes)
+        # rather than failing a download that is already running.
+        import sys as _sys  # noqa: PLC0415 - test-local module stubbing
+
+        class _Boom:
+            def find_spec(self, name, path=None, target=None):  # noqa: ARG002
+                if name.startswith("streamlit"):
+                    raise ImportError("no streamlit in a core-only install")
+                return None
+
+        monkeypatch.setattr(_sys, "meta_path", [_Boom(), *_sys.meta_path])
+        seen = []
+        res = sync.run_sync(
+            "unused-root",
+            on_progress=lambda d, t, line: seen.append((d, t)),
+            python_exe=sys.executable,
+        )
+        assert res.ok is True
+        assert (2, 2) in seen
+
     def test_output_is_truncated_to_the_tail(self, fake_downloader, tmp_path, monkeypatch):
         # A 503-ticker run logs thousands of lines; none of it belongs in a browser.
         stub = tmp_path / "chatty.py"
@@ -687,3 +1117,32 @@ class TestRunSync:
         res = sync.run_sync("unused-root", python_exe=sys.executable)
         assert len(res.output.splitlines()) <= 40
         assert res.output.splitlines()[-1] == "bars written 1,000"
+
+class TestSyncButtonIsWired:
+    """The sidebar button must actually run the sync it advertises.
+
+    ``render_archive_sync``'s fragment defined a progress callback and stopped:
+    the button set ``archive_sync_result_running`` and nothing called
+    ``run_sync``, cleared the flag, or stored a result -- so the sidebar sat on
+    "Syncing…" forever.  ``run_sync`` itself was well tested; the wiring between
+    the button and it was not, which is how the button shipped dead.
+    """
+
+    def test_the_fragment_calls_run_sync_and_clears_the_flag(self):
+        from apphelpers import app_source
+
+        body = app_source()
+        start = body.index("def _sync_block")
+        fragment = body[start:start + 4000]
+        assert "SYNC.run_sync(" in fragment, (
+            "the sync fragment never calls run_sync; the button is decorative"
+        )
+        assert 'SYNC_RESULT_KEY + "_running"] = False' in fragment, (
+            "the running flag is never cleared; the button wedges on 'Syncing…'"
+        )
+        assert "st.session_state[SYNC_RESULT_KEY] = outcome" in fragment, (
+            "the result is never stored for the caption below the button"
+        )
+        assert "load_panel_search.clear()" in fragment, (
+            "a successful sync must invalidate the cached panel search"
+        )

@@ -38,7 +38,9 @@ files are repaired **in place** (via a temp file + ``os.replace``) only
 after the repaired bytes re-read successfully. Healthy files are left
 untouched. Exit status is non-zero if any file could not be repaired.
 """
-import struct, sys, time
+import struct
+import sys
+import time
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -269,7 +271,12 @@ def _first_bad_output(colname, fields, out: bytes):
         if len(out)<n*8: return len(out)
         vals=struct.unpack(f'<{n}q', out[:n*8])
         for i,v in enumerate(vals):
-            if not (0 < v < 4102444800000): return i*8
+            # 4102444800000 is 2100-01-01 in milliseconds -- the unit the
+            # archives store.  A microsecond file (pandas' default) exceeds it
+            # by 1000x and every value reads as corrupt, so accept either unit:
+            # the bound that matters is "a plausible epoch timestamp", and the
+            # sortedness check below is what actually discriminates.
+            if not (0 < v < 4102444800000000): return i*8
             if i and v<vals[i-1]: return i*8
         return None
     if colname in ('open','high','low','close'):
@@ -386,13 +393,13 @@ def _snappy_decompress_partial(blk: bytes):
 def _prefix_valid_len(colname, fields, out: bytes):
     """Bytes of decompressed output that are plausible (prefix)."""
     import math as _math
-    try: n=fields[7][1]
+    try: fields[7][1]
     except Exception: return 0
     if colname=='timestamp':
         vals=struct.unpack(f'<{len(out)//8}q', out[:(len(out)//8)*8]) if len(out)>=8 else ()
         prev=None
         for i,v in enumerate(vals):
-            if not (0 < v < 4102444800000): return i*8
+            if not (0 < v < 4102444800000000): return i*8  # see _first_bad_output
             if prev is not None and v<prev: return i*8
             prev=v
         return len(vals)*8
@@ -478,7 +485,7 @@ def _data_prefix_score(page_bytes, num_values, dict_size):
     nbytes=(bw+7)//8
     while count<num_values:
         if pos>=len(page_bytes): break
-        shift=0; header=0; hstart=pos
+        shift=0; header=0
         ok=True
         while True:
             if pos>=len(page_bytes): ok=False; break
@@ -524,7 +531,6 @@ def _input_pos_of_output(blk: bytes, target_out: int):
         return None
     out_len=0
     while pos < len(blk):
-        estart=pos
         tag=blk[pos]; pos+=1; typ=tag&3
         if typ==0:
             code=tag>>2
@@ -742,8 +748,8 @@ def repair_file(path: str, out_path: str) -> dict:
                     del buf[combo[j] + j]
         if found is None:
             # incremental for dict pages (type 2): check header type
-            try: hf,_=parse_header(buf,ps)
-            except Exception: hf={}
+            try: parse_header(buf,ps)
+            except Exception: pass
             if repair_page_incremental(buf, ps, colname, expect_next, dict_size=_ds(colname), dict_vals=_dvals(colname)):
                 n_inserted = len(buf)-len(orig)
                 continue

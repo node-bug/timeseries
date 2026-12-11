@@ -68,10 +68,12 @@ _ns = load_app_functions(
         "resolve_bar_index",
         "_live_path_is_stale",
         "_closest_match_path",
+        "_closest_match_window",
         "_closest_distance_label",
         "_freeze_closest_match",
         "_frozen_match_is_usable",
         "_frozen_or_rebuilt_match",
+        "_frozen_or_rebuilt_match_window",
         "_proj_ticktext",
         "chart_config",
     },
@@ -98,8 +100,10 @@ build_forecast_path_figure = _ns["build_forecast_path_figure"]
 forecast_path_for = _ns["forecast_path_for"]
 _live_path_is_stale = _ns["_live_path_is_stale"]
 _closest_match_path = _ns["_closest_match_path"]
+_closest_match_window = _ns["_closest_match_window"]
 _freeze_closest_match = _ns["_freeze_closest_match"]
 _frozen_match_is_usable = _ns["_frozen_match_is_usable"]
+_frozen_or_rebuilt_match_window = _ns["_frozen_or_rebuilt_match_window"]
 
 
 @pytest.fixture(autouse=True)
@@ -473,6 +477,226 @@ class TestTheClosestMatchIsFrozenToo:
         assert "frozen_match=frozen_match" in body, (
             "the frozen match must be handed to the figure"
         )
+        assert "show_match_window=True" in body, (
+            "the Live tab must ask for the matched window on the left of the "
+            "anchor bar, or the dotted line starts where the evidence ends"
+        )
+
+
+class TestTheMatchWindowIsDrawnLeftOfTheAnchor:
+    """The dotted line runs through the matched window, not just past it.
+
+    The forward series starts at offset 0 -- the anchor bar -- so on its own
+    the orange trace begins exactly where the evidence ends.  The Live chart
+    draws the window that was matched ending on that same anchor point: the
+    shape that matched, then what followed it.  The left half is context for
+    the projection rather than the projection itself, so it is drawn fainter
+    -- thinner and at reduced opacity, with no legend entry -- and the
+    full-strength dotted trace on the right stays the claim.
+    """
+
+    def _pair(self, pipe):
+        """The frozen pair the Live tab stores, against ``pipe``'s own tail."""
+        anchor_ts, start_ts = live_pinned_anchor(pipe, "QQQ", 10)
+        assert anchor_ts is not None and start_ts is not None
+        anchor = resolve_bar_index(pipe, anchor_ts)
+        start = resolve_bar_index(pipe, start_ts)
+        assert anchor is not None and start is not None
+        path = forecast_path_for(
+            "k", pipe, length=10, horizon=10, k=1,
+            amplitude_weight=0.0, window=(start, anchor + 1),
+        )
+        assert path is not None, "the fixture must yield a path"
+        return path, _freeze_closest_match(pipe.close, path), anchor, start
+
+    def _figure(self, pipe, path, frozen, anchor, start, **kw):
+        return build_forecast_path_figure(
+            pipe, path, history_bars=10, title="Live", show_median=False,
+            units="price", separator="anchor", projection_anchor=anchor,
+            hist_start=start, hist_stop=pipe.n_bars, frozen_match=frozen,
+            show_match_window=True, **kw,
+        )
+
+    def test_the_window_is_frozen_with_the_forward_series(self):
+        """The left half is a value in the same record, not a re-read index.
+
+        The archive rolls, so a window re-derived from ``path.starts[0]`` on a
+        later poll would name a different span -- the same bug the forward
+        series was frozen to fix, one half to the left.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, _, _ = self._pair(pipe)
+        assert frozen["window"] is not None
+        np.testing.assert_allclose(
+            frozen["window"], _closest_match_window(pipe.close, path))
+        assert len(frozen["window"]) == path.length
+        # Rebasing to the match's own anchor close ends the window at 0%.
+        assert float(frozen["window"][-1]) == pytest.approx(0.0, abs=1e-9)
+
+    def test_the_dotted_line_extends_left_of_the_anchor(self):
+        """Two traces meeting at the anchor: faint window, full projection.
+
+        The window's last point and the forward series' first point are the
+        same anchor bar at the same price, so the join is a single shared
+        point rather than a duplicated or gapped one.  The left half is its
+        own trace so it can be drawn fainter than the projection -- thinner,
+        at reduced opacity, and with no legend entry of its own.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, anchor, start = self._pair(pipe)
+        fig = self._figure(pipe, path, frozen, anchor, start)
+
+        window_trace, proj_trace = fig.data[-2], fig.data[-1]
+        # The projection keeps its full-strength dotted style and legend name.
+        assert proj_trace.line.dash == "dot"
+        assert proj_trace.line.color == "#ff7f0e"
+        assert proj_trace.line.width == 1.5
+        assert proj_trace.name.startswith("closest match (distance")
+        # The matched window is quieter on every axis: thinner, translucent,
+        # and absent from the legend.
+        assert window_trace.line.dash == "dot"
+        assert window_trace.line.color == "rgba(255,127,14,0.45)"
+        assert window_trace.line.width == 1
+        assert window_trace.showlegend is False
+
+        win_x = np.asarray(window_trace.x, dtype=int)
+        win_y = np.asarray(window_trace.y, dtype=float)
+        proj_x = np.asarray(proj_trace.x, dtype=int)
+        proj_y = np.asarray(proj_trace.y, dtype=float)
+        # The window's ``length`` bars ending on the anchor; the forward
+        # series' ``horizon + 1`` points starting on that same bar.
+        assert win_x[0] == anchor - path.length + 1
+        assert win_x[-1] == anchor
+        assert len(win_x) == path.length
+        assert proj_x[0] == anchor
+        assert proj_x[-1] == anchor + path.horizon
+        assert len(proj_x) == path.horizon + 1
+        # Both halves meet at the anchor close, in the chart's price unit.
+        base = float(pipe.close[anchor])
+        assert win_y[-1] == pytest.approx(base, abs=1e-9)
+        assert proj_y[0] == pytest.approx(base, abs=1e-9)
+        # The left half is the matched window rebased onto the anchor close.
+        expected = base * (1 + frozen["window"] / 100.0)
+        np.testing.assert_allclose(win_y, expected)
+
+    def test_the_left_half_does_not_change_when_the_archive_rolls(self):
+        """The frozen window survives the roll the forward series survives.
+
+        A *roll* poll shifts every bar index, so a window re-derived from
+        ``path.starts[0]`` would draw a different span under a frozen
+        forecast -- which is why the window is frozen as a value.
+        """
+        first = _window(0, 1170)
+        rolled = _window(390, 1950)
+
+        anchor_ts, start_ts = live_pinned_anchor(first, "QQQ", 10)
+        assert anchor_ts is not None and start_ts is not None
+        path, frozen, _, _ = self._pair(first)
+
+        anchor = resolve_bar_index(rolled, anchor_ts)
+        start = resolve_bar_index(rolled, start_ts)
+        assert anchor is not None and start is not None
+
+        fig_first = self._figure(
+            first, path, frozen,
+            resolve_bar_index(first, anchor_ts),
+            resolve_bar_index(first, start_ts))
+        fig_rolled = self._figure(rolled, path, frozen, anchor, start)
+
+        # The window trace is second-to-last: the projection trace follows it.
+        y_first = np.asarray(fig_first.data[-2].y, dtype=float)
+        y_rolled = np.asarray(fig_rolled.data[-2].y, dtype=float)
+        np.testing.assert_array_equal(
+            y_rolled, y_first,
+            err_msg=(
+                "the matched window changed when the archive rolled: it must "
+                "be drawn from the frozen series, not re-read from a moving "
+                "bar index"
+            ),
+        )
+
+    def test_the_window_is_clipped_to_the_history_on_screen(self):
+        """The segment never reaches left of the first bar drawn.
+
+        The window is ``length`` bars ending on the anchor, but the history
+        on screen can be shorter than that -- here the pinned start sits
+        inside the window -- so the segment is cut at the history's edge
+        rather than drawn past the axis.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, anchor, start = self._pair(pipe)
+        # A history starting five bars before the anchor: only the last five
+        # bars of the ten-bar matched window are on screen.
+        fig = self._figure(pipe, path, frozen, anchor, anchor - 4)
+
+        x = np.asarray(fig.data[-2].x, dtype=int)
+        assert x[0] == anchor - 4
+        assert x[-1] == anchor
+        assert len(x) == 5
+
+    def test_a_record_without_a_window_key_still_draws_the_left_half(self):
+        """An older build's record has no ``window`` -- rebuilt, not dropped.
+
+        The record predates the left half, so the missing key means the half
+        did not exist yet rather than that the match could not be
+        reconstructed.  Rebuilding from the current archive is the same
+        fallback the forward series already makes for such a session.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, anchor, start = self._pair(pipe)
+        legacy = {"length": frozen["length"], "horizon": frozen["horizon"],
+                  "series": frozen["series"]}
+        assert "window" not in legacy
+
+        rebuilt = _frozen_or_rebuilt_match_window(legacy, pipe.close, path)
+        assert rebuilt is not None
+        np.testing.assert_allclose(rebuilt, frozen["window"])
+
+        fig = self._figure(pipe, path, legacy, anchor, start)
+        x = np.asarray(fig.data[-2].x, dtype=int)
+        assert x[0] == anchor - path.length + 1
+
+    def test_a_frozen_none_window_stays_none(self):
+        """A window that could not be reconstructed is not resurrected.
+
+        The forward series still draws; only the left half is absent, exactly
+        as a missing forward series leaves the median drawn on other charts.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, anchor, start = self._pair(pipe)
+        frozen = {**frozen, "window": None}
+        assert _frozen_or_rebuilt_match_window(
+            frozen, pipe.close, path) is None
+
+        fig = self._figure(pipe, path, frozen, anchor, start)
+        # No window trace at all: the last trace is the projection alone,
+        # starting on the anchor bar as it always has.
+        assert len(fig.data) == 4
+        x = np.asarray(fig.data[-1].x, dtype=int)
+        assert x[0] == anchor
+        assert len(x) == path.horizon + 1
+
+    def test_the_other_charts_do_not_draw_the_window(self):
+        """The default is off: only the Live and Scan tabs ask for it.
+
+        The shared charts already draw the query window as their blue
+        history, so a dotted copy of the match's window would crowd them.
+        The Scan chart shares the Live mode and asks for the left half too;
+        that wiring is asserted in ``test_scan_tab``.
+        """
+        pipe = _window(0, 1170)
+        path, frozen, anchor, start = self._pair(pipe)
+
+        fig = build_forecast_path_figure(
+            pipe, path, history_bars=10, title="Live", show_median=False,
+            units="price", separator="anchor", projection_anchor=anchor,
+            hist_start=start, hist_stop=pipe.n_bars, frozen_match=frozen,
+        )
+        x = np.asarray(fig.data[-1].x, dtype=int)
+        assert x[0] == anchor, (
+            "without show_match_window the dotted line must start on the "
+            "anchor bar, exactly as it always has"
+        )
 
 
 class TestTheLiveChartShowsTheWholeTape:
@@ -667,9 +891,12 @@ class TestTheAxisHasNoDuplicateTimestamp:
         assert len(at_anchor) == 1, (
             "the anchor bar must be labelled exactly once, got %r" % (at_anchor,)
         )
-        # And the label is the anchor's own time of day.
+        # And the label is the anchor's own time of day.  The axis prints clock
+        # times only (full stamp on the first tick / a date change -- see
+        # ``axis_tick_labels``), and this short history sits inside one session,
+        # so the anchor's label is its bare clock time.
         anchor_ts_local = pd.Timestamp(pipe.bars["timestamp"].iloc[anchor])
-        assert at_anchor[0] == anchor_ts_local.strftime("%B %-d, %Y %H:%M")
+        assert at_anchor[0] == anchor_ts_local.strftime("%H:%M")
 
     def test_the_projection_starts_on_the_anchor_bar(self):
         """Offset 0 is the anchor, so the projection and the history share it.
@@ -1053,9 +1280,12 @@ class TestTheSeparatorIsPinned:
         assert len(at_anchor) == 1, (
             "the anchor must be labelled exactly once, got %r" % (at_anchor,)
         )
+        # The anchor's label is its clock time: the axis prints the full stamp
+        # only on the first tick and where the date changes (see
+        # ``axis_tick_labels``), and the anchor sits mid-session here.
         assert at_anchor[0] == pd.Timestamp(
             later.bars["timestamp"].iloc[anchor]
-        ).strftime("%B %-d, %Y %H:%M")
+        ).strftime("%H:%M")
 
         # The separator is labelled exactly once as well.
         sep = int(self._separator_x(fig))
@@ -1063,8 +1293,175 @@ class TestTheSeparatorIsPinned:
         assert len(at_sep) == 1, (
             "the separator must be labelled exactly once, got %r" % (at_sep,)
         )
-        # Its label is the anchor's own timestamp, since the separator stands
+        # Its label is the anchor's own clock time, since the separator stands
         # where the projection bars start -- on the anchor itself.
         assert at_sep[0] == pd.Timestamp(
             later.bars["timestamp"].iloc[anchor]
-        ).strftime("%B %-d, %Y %H:%M")
+        ).strftime("%H:%M")
+
+
+class TestAnAgedOutPinIsRePinned:
+    """A pin Yahoo's rolling window has dropped must not blank the tab forever.
+
+    Yahoo serves ~29 days of minute bars, so the pinned bars eventually age
+    out of the front of the refreshed frame.  ``resolve_bar_index`` then
+    returns ``None`` -- correctly, since the bar no longer exists -- and the
+    tab used to warn "The pinned starting bar is no longer in the archive"
+    on every poll, permanently.  The fix drops the pin (and the frozen
+    projection built on it) and re-pins against the refreshed tape.
+    """
+
+    def test_the_tab_re_pins_when_the_pin_has_aged_out(self):
+        body = app_block(
+            r"def render_live_tab\(.*?\n(?=def )",
+            "render_live_tab",
+        )
+        assert "live_pinned_anchor(pipe, symbol, recent_bars)" in body, (
+            "the aged-out branch must re-take the pin against the refreshed "
+            "pipeline, or the tab warns forever"
+        )
+        assert "LIVE_ANCHOR_KEY" in body and "LIVE_HIST_START_KEY" in body, (
+            "the aged-out branch must clear the stored pin keys"
+        )
+
+    def test_an_aged_out_pin_resolves_to_none_then_re_pins(self):
+        """The mechanism the branch relies on, end to end on the fixture tape."""
+        first = _window(0, 1170)
+        anchor_ts, start_ts = live_pinned_anchor(first, "QQQ", 10)
+        assert anchor_ts is not None and start_ts is not None
+
+        # A frame rolled entirely past the pinned bars: the pin is gone.
+        rolled_past = _window(2000, 4290)
+        assert resolve_bar_index(rolled_past, anchor_ts) is None
+        assert resolve_bar_index(rolled_past, start_ts) is None
+
+        # Clearing the pin and re-taking it (what the poll fragment does)
+        # yields moments that resolve in the refreshed frame.
+        for key in ("live_anchor_ts_QQQ_1m", "live_hist_start_ts_QQQ_1m",
+                    "live_recent_bars_width_QQQ_1m"):
+            _ST.session_state.pop(key, None)
+        # ``live_state_key`` namespaces by symbol + resolution; clear by the
+        # keys the helper actually wrote, whatever their exact spelling.
+        for key in list(_ST.session_state):
+            if "QQQ" in key:
+                _ST.session_state.pop(key, None)
+        anchor2, start2 = live_pinned_anchor(rolled_past, "QQQ", 10)
+        assert anchor2 is not None and start2 is not None
+        assert resolve_bar_index(rolled_past, anchor2) is not None
+        assert resolve_bar_index(rolled_past, start2) is not None
+        assert anchor2 == rolled_past.bars["timestamp"].iloc[-1]
+
+    def test_the_poll_fragment_re_pins_without_unbound_local(self):
+        """Executing the fragment must not raise ``UnboundLocalError``.
+
+        The aged-out branch reassigns ``anchor_ts``/``hist_start_ts`` inside
+        ``_live_poll_fragment``.  Without a ``nonlocal`` declaration those
+        names are locals for the whole fragment body, so the *first* read --
+        resolving the pinned moments against the refreshed pipeline -- raised
+        ``UnboundLocalError: cannot access local variable 'anchor_ts'``
+        before the branch was ever reached.  The source-text assertions above
+        cannot see that; only running the fragment can.  So this test runs
+        the real ``render_live_tab`` with a fragment decorator that executes
+        the body inline, a fetch stub serving a frame rolled entirely past
+        the pin, and asserts the chart is drawn at the re-pinned anchor.
+        """
+        from types import SimpleNamespace
+
+        from timeseries import matching as _matching
+        from timeseries.pipeline import pipeline_from_frame as _pkg_pff
+
+        first = _window(0, 1170)
+        anchor_ts, _start_ts = live_pinned_anchor(first, "QQQ", 10)
+        assert anchor_ts is not None
+
+        # The refreshed frame has rolled entirely past the pinned bars.
+        rolled_raw = _TAPE.iloc[2000:4290].reset_index(drop=True)
+        rolled_pipe = _window(2000, 4290)
+        assert resolve_bar_index(rolled_pipe, anchor_ts) is None
+
+        drawn = {}
+
+        class _LiveSt(_FakeSt):
+            def slider(self, label, **kwargs):
+                return kwargs.get("value", 10)
+
+            def subheader(self, *args, **kwargs):
+                pass
+
+            def info(self, *args, **kwargs):
+                pass
+
+            def warning(self, *args, **kwargs):
+                drawn.setdefault("warnings", []).append(args[0] if args else "")
+
+            def error(self, *args, **kwargs):
+                drawn.setdefault("errors", []).append(args[0] if args else "")
+
+            def plotly_chart(self, fig, **kwargs):
+                drawn["fig"] = fig
+
+            def fragment(self, func=None, **kwargs):
+                # Run the body inline, as Streamlit's first poll does.
+                def _run(f):
+                    f()
+                    return f
+
+                return _run(func) if func is not None else _run
+
+        live_st = _LiveSt()
+        # Share the one session-state dict: in the app the fragment and
+        # ``live_pinned_anchor`` read the same ``st.session_state``, and the
+        # aged-out branch's pops must be visible to the re-pin.  A copy here
+        # would leave the helper reading the stale pin.
+        live_st.session_state = _ST.session_state
+
+        def _fake_fetch(symbol, *, refresh=False, timeframe=None):
+            return SimpleNamespace(frame=rolled_raw)
+
+        def _fake_progression(pipe, symbol, *, amplitude_weight=None):
+            drawn["progression_pipe"] = pipe
+
+        ns = load_app_functions(
+            {"render_live_tab"},
+            namespace={
+                "st": live_st,
+                "M": _matching,
+                "Pipeline": Pipeline,
+                "fetch_ticker_cached": _fake_fetch,
+                "pipeline_from_frame": _pkg_pff,
+                "render_progression_section": _fake_progression,
+                # The helpers the tab body calls, supplied from the module
+                # namespace loaded above: ``load_app_functions`` execs only
+                # the named bodies, so a caller must seed the rest.
+                "live_pinned_anchor": live_pinned_anchor,
+                "live_state_key": live_state_key,
+                "resolve_bar_index": resolve_bar_index,
+                "forecast_path_for": forecast_path_for,
+                "build_forecast_path_figure": build_forecast_path_figure,
+                "_live_path_is_stale": _live_path_is_stale,
+                "_freeze_closest_match": _freeze_closest_match,
+                "_frozen_match_is_usable": _frozen_match_is_usable,
+                "chart_config": _ns["chart_config"],
+            },
+        )
+        render_live_tab = ns["render_live_tab"]
+
+        # Must not raise UnboundLocalError (or anything else).
+        render_live_tab(first, "QQQ")
+
+        assert "fig" in drawn, (
+            "the aged-out poll must re-pin and draw, not warn and blank: "
+            "warnings={!r} errors={!r}".format(
+                drawn.get("warnings"), drawn.get("errors"))
+        )
+        assert not drawn.get("warnings"), (
+            "a re-pinnable aged-out pin must not warn: {!r}".format(
+                drawn.get("warnings"))
+        )
+        # The re-pin took the refreshed tape's newest bar as the anchor, and
+        # the frozen projection was rebuilt against it.
+        new_anchor = _ST.session_state[
+            live_state_key("QQQ", "live_anchor_ts")]
+        assert new_anchor == rolled_pipe.bars["timestamp"].iloc[-1]
+        assert _ST.session_state.get(live_state_key("QQQ", "live_path")) \
+            is not None, "the re-pinned poll must freeze a fresh projection"

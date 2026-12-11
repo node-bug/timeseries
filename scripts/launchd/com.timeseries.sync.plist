@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Daily archive sync for the timeseries project (macOS launchd).
+
+  Install:
+      cp scripts/launchd/com.timeseries.sync.plist ~/Library/LaunchAgents/
+      # edit the two /path/to/timeseries placeholders below first
+      launchctl load ~/Library/LaunchAgents/com.timeseries.sync.plist
+
+  Runs both downloaders --incremental at 17:30 local on weekdays, after the
+  US close. The 1-minute archive is the urgent one: Yahoo only serves the
+  last ~30 days of minute bars, so a session not downloaded inside that
+  window is gone for good. The daily archive has no retention wall, but the
+  same job keeps it current and catches retroactive revisions.
+
+  Logs go to /tmp/timeseries_sync.log (stdout+stderr). Uninstall with:
+      launchctl unload ~/Library/LaunchAgents/com.timeseries.sync.plist
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.timeseries.sync</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/sh</string>
+        <string>-c</string>
+        <string>cd /path/to/timeseries &amp;&amp; .venv/bin/python scripts/download_sp500.py --incremental &amp;&amp; .venv/bin/python scripts/download_daily.py --incremental --days 5</string>
+    </array>
+
+    <key>StartCalendarInterval</key>
+    <array>
+        <dict>
+            <key>Weekday</key>
+            <integer>1</integer>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key>
+            <integer>2</integer>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key>
+            <integer>3</integer>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key>
+            <integer>4</integer>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+        <dict>
+            <key>Weekday</key>
+            <integer>5</integer>
+            <key>Hour</key>
+            <integer>17</integer>
+            <key>Minute</key>
+            <integer>30</integer>
+        </dict>
+    </array>
+
+    <key>StandardOutPath</key>
+    <string>/tmp/timeseries_sync.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/timeseries_sync.log</string>
+</dict>
+</plist>

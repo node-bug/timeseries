@@ -145,13 +145,13 @@ def threading_layer_status() -> dict:
     }
 
     try:
-        from numba.np.ufunc import parallel as _numba_parallel
-    except Exception:
+        from numba.np.ufunc import parallel as _numba_parallel  # noqa: PLC0415 - optional dep, probed lazily
+    except Exception:  # noqa: BLE001 - any failure means numba is unavailable
         return status
 
     try:
         status["layer"] = _numba_parallel.threading_layer()
-    except Exception:
+    except Exception:  # noqa: BLE001 - uninitialised layer raises RuntimeError; absence is the answer
         # "Threading layer is not initialized." -- no parallel region has run yet.
         pass
 

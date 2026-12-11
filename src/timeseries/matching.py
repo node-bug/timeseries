@@ -46,6 +46,12 @@ from typing import Optional
 
 import numpy as np
 
+from .matrix_profile import (
+    amplitude_profile,
+    distance_profile,
+    excl_zone_for,
+)
+
 __all__ = [
     "Query",
     "Match",
@@ -203,8 +209,6 @@ def exclusion_mask(
     margin policy has exactly one definition.  An explicit ``margin`` still wins,
     which is what lets the tests contrast the strict margin against the library's.
     """
-    from .matrix_profile import excl_zone_for
-
     L = query.length
     if margin is None:
         margin = excl_zone_for(L, strict=True)
@@ -516,8 +520,6 @@ def find_matches(
     independent evidence.  :func:`exclusion_mask` encodes the stricter full-window
     margin.
     """
-    from .matrix_profile import amplitude_profile, distance_profile
-
     series = np.asarray(series, dtype=float)
     if series.ndim not in (1, 2):
         raise ValueError(f"series must be 1-D or 2-D, got shape {series.shape}")

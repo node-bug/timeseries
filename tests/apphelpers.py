@@ -351,6 +351,11 @@ def load_app_functions(names, namespace=None) -> dict:
                         # ``build_forecast_path_figure`` calls it, so it has to be
                         # loaded before the figure is.
                         "_proj_ticktext",
+                        # ``axis_tick_labels``/``_proj_axis_ticktext`` are the
+                        # compact axis formatters (clock time only, full stamp
+                        # where the display-zone date changes) every chart's
+                        # x axis now labels through.
+                        "axis_tick_labels", "_proj_axis_ticktext",
                         # The closest-match helpers.  ``build_forecast_path_figure``
                         # resolves the orange trace through
                         # ``_frozen_or_rebuilt_match``, which calls
@@ -361,8 +366,10 @@ def load_app_functions(names, namespace=None) -> dict:
                         # before the figure is drawn, or the trace raises a
                         # ``NameError`` at draw time.
                         "_closest_match_path",
+                        "_closest_match_window",
                         "_frozen_match_is_usable",
                         "_frozen_or_rebuilt_match",
+                        "_frozen_or_rebuilt_match_window",
                         "_freeze_closest_match",
                         "panel_root_for",
                         "timeframe_scope"]
@@ -375,6 +382,19 @@ def load_app_functions(names, namespace=None) -> dict:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
             exec(compile(ast.Module(body=[node], type_ignores=[]), APP, "exec"), ns)
             found.add(node.name)
+
+    # Names extracted to a library module (app.py re-exports them) resolve from
+    # there instead of failing: the definition moved, the behaviour did not.
+    # ``timeseries.markov_figures`` is the first such module; a name is only
+    # satisfied this way when the library actually defines it.
+    missing = wanted - found
+    if missing:
+        from timeseries import markov_figures as _mf  # noqa: PLC0415 - deliberate local
+
+        for name in sorted(missing):
+            if hasattr(_mf, name):
+                ns[name] = getattr(_mf, name)
+                found.add(name)
 
     missing = wanted - found
     assert not missing, "{} not found at module level in app.py".format(

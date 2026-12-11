@@ -47,7 +47,18 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterator, Optional, Sequence
 
-from .store import EASTERN, PanelStore
+import pyarrow.parquet as pq
+
+from .store import (
+    EASTERN,
+    PanelStore,
+    _iter_partition_files,
+    _session_settled_after,
+    cohort_symbols,
+    read_manifest,
+    session_bounds,
+    verify_manifest,
+)
 from .timeframes import DEFAULT_TIMEFRAME, resolve_timeframe
 
 # The ``except Exception`` guards below deliberately degrade (empty status,
@@ -61,6 +72,8 @@ __all__ = [
     "archive_integrity",
     "archive_status",
     "daily_script_path",
+    "latest_available_bar",
+    "needs_sync",
     "parse_progress",
     "run_sync",
     "stock_script_path",
@@ -102,17 +115,44 @@ STALE_AFTER_DAYS = 2
 #: close.
 STALE_AFTER_SESSIONS = 2
 
-# Log line emitted by ``download_sp500.main`` for one batch of tickers.  Matched rather
-#: than parsed positionally so an added or reordered field does not silently shift the
-# counts.  The spacing is deliberately loose: the downloader pads its labels so the
-# numbers align in a terminal, and a parser pinned to single spaces would report zero
-# progress -- leaving the bar at 0% through an entire real download.
-_BATCH_RE = re.compile(r"batch\s+(\d+)\s*/\s*(\d+)\s*:?\s*(\d+)\s*/\s*(\d+)\s+symbols")
+# Log lines emitted per batch of tickers.  Matched rather than parsed positionally
+#: so an added or reordered field does not silently shift the counts.  The spacing
+# is deliberately loose: the downloader pads its labels so the numbers align in a
+# terminal, and a parser pinned to single spaces would report zero progress --
+# leaving the bar at 0% through an entire real download.
+#
+# Two shapes share the ``batch N/M`` head:
+#
+# * minute (``download_sp500``): ``batch 3/21: 25/25 symbols, 45,890 bars`` --
+#   the ``symbols`` tail is what used to be required, which is why only the
+#   minute downloader ever moved the bar;
+# * daily (``download_daily``): ``batch 5/11`` alone (its ``_write_batch``
+#   logs nothing after the counts), plus ``batch 5/11 failed: ...`` when a
+#   batch raises.  Neither matched the old pattern, so a daily sync's bar
+#   froze at whatever the last minute-shaped line had set -- or at 0% -- for
+#   the whole run, reading exactly like a hung download.
+#
+# The ``symbols`` tail stays optional and the failure suffix is consumed, so
+# both downloaders' lines (and a failed batch, which still counts as done)
+# yield the same ``("batch", done, total)``.
+_BATCH_RE = re.compile(
+    r"batch\s+(\d+)\s*/\s*(\d+)"
+    r"(?:\s*:?\s*\d+\s*/\s*\d+\s+symbols|\s+failed\b)?"
+)
 _DONE_RE = re.compile(r"^Done in\s+([\d.]+)s")
 _BARS_RE = re.compile(r"^\s*bars written\s+([\d,]+)")
 _SESSIONS_RE = re.compile(r"^\s*sessions written\s+([\d,]+)")
+_EXTENDED_RE = re.compile(r"^\s*sessions extended\s+([\d,]+)")
 _REVISED_RE = re.compile(r"^\s*sessions revised\s+([\d,]+)")
 _REJECTED_RE = re.compile(r"^\s*sessions rejected\s+([\d,]+)")
+# The daily downloader's one-line summary instead of the minute one's padded
+# block: ``sessions written=9702 extended=0 unchanged=95 revised=0
+# rejected=0 bars=9702``.  Without this shape every daily counter stayed at
+# its zero default, so a catch-up that wrote 9,702 bars reported "already up
+# to date" -- the bars landed, but nothing on the page said so.
+_DAILY_SUMMARY_RE = re.compile(
+    r"sessions written=([\d,]+).*?extended=([\d,]+).*?revised=([\d,]+).*?rejected=([\d,]+).*?bars=([\d,]+)"
+)
 
 
 def _int(text: str) -> int:
@@ -161,11 +201,16 @@ class SyncResult:
     output: str = ""
     bars_written: int = 0
     sessions_written: int = 0
+    sessions_extended: int = 0
     sessions_revised: int = 0
     sessions_rejected: int = 0
     elapsed_s: float = 0.0
     error: str = ""
     #: Batches seen, so a stalled run can report "12 of 21" rather than nothing.
+    #: Cumulative across the downloader's date chunks (see ``run_sync``): the
+    #: minute downloader restarts its ``batch N/M`` numbering for every
+    #: ~7-day chunk Yahoo allows, so a raw last-line value would sawtooth
+    #: 1..22, 1..22, … and the bar would visibly restart several times a run.
     batches_done: int = 0
     batches_total: int = 0
 
@@ -173,8 +218,18 @@ class SyncResult:
         """One-line human summary, used in the button's success caption."""
         if not self.ok:
             return self.error or "sync failed"
-        if self.bars_written == 0:
+        touched = self.sessions_written + self.sessions_extended
+        if self.bars_written == 0 and touched == 0:
             return "already up to date - nothing new to store"
+        if self.sessions_extended:
+            # An intraday re-sync extends today's still-accumulating sessions
+            # instead of writing new ones, so ``sessions_written`` alone read
+            # "32,131 new bars across 0 sessions" for a run that had plainly
+            # landed bars.  Report both kinds, and total them in the headline.
+            return "{:,} new bars across {:,} sessions ({:,} new, {:,} extended) in {:.0f}s".format(
+                self.bars_written, touched, self.sessions_written,
+                self.sessions_extended, self.elapsed_s,
+            )
         return "{:,} new bars across {:,} sessions in {:.0f}s".format(
             self.bars_written, self.sessions_written, self.elapsed_s
         )
@@ -190,6 +245,8 @@ def parse_progress(line: str) -> Optional[tuple]:
     * ``("batches", done, total)`` from the final archive line
     * ``("stat", name, value)`` for one of the summary counters
     * ``("elapsed", seconds)`` from the ``Done in`` line
+    * ``("stats", {name: value, ...})`` for the daily downloader's one-line
+      summary, which carries four counters at once
     """
     m = _BATCH_RE.search(line)
     if m:
@@ -202,12 +259,23 @@ def parse_progress(line: str) -> Optional[tuple]:
     for name, pattern in (
         ("bars_written", _BARS_RE),
         ("sessions_written", _SESSIONS_RE),
+        ("sessions_extended", _EXTENDED_RE),
         ("sessions_revised", _REVISED_RE),
         ("sessions_rejected", _REJECTED_RE),
     ):
         m = pattern.match(line)
         if m:
             return ("stat", name, _int(m.group(1)))
+
+    m = _DAILY_SUMMARY_RE.search(line)
+    if m:
+        return ("stats", {
+            "sessions_written": _int(m.group(1)),
+            "sessions_extended": _int(m.group(2)),
+            "sessions_revised": _int(m.group(3)),
+            "sessions_rejected": _int(m.group(4)),
+            "bars_written": _int(m.group(5)),
+        })
     return None
 
 
@@ -290,6 +358,13 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
         "stale": True,
         "never_synced": True,
         # --- cohort-aware additions ------------------------------------- #
+        #: Symbols the frontier is measured over: the registry unioned with
+        #: the partitions on disk (see :func:`timeseries.store.cohort_symbols`).
+        #: Non-constituent extras are cohort members, so they count towards
+        #: the frontier and are named when behind it -- they are synced by
+        #: every default run, so "not a constituent" is no longer a reason a
+        #: stale extra goes unreported.
+        "cohort": 0,
         #: The date most tickers have reached (the mode of per-ticker newest).
         "frontier": None,
         #: Tickers whose newest session is exactly the frontier.
@@ -327,7 +402,23 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
     out["never_synced"] = False
 
     # --- per-ticker newest sessions ------------------------------------- #
-    newest_per_ticker = {sym: days[-1] for sym, days in per_ticker.items()}
+    # Measured over the **cohort** (registry ∪ disk), not over whatever
+    # partitions happen to be readable.  The two differ in both directions:
+    # a registered symbol whose partitions are all unreadable is in the
+    # cohort but has no newest session, so it counts as behind rather than
+    # vanishing from the denominator; and the class-share duplicate
+    # spellings on disk (``BRK.B`` beside ``BRK-B``) collapse to one member
+    # through :func:`yahoo_symbol`, instead of reporting the stale duplicate
+    # as a lagging ticker forever.  ``tickers`` above stays the raw held
+    # count -- it answers "how many ticker dirs are on disk", a different
+    # question from "how many symbols must a sync keep current".
+    cohort = cohort_symbols(root)
+    out["cohort"] = len(cohort)
+    newest_per_ticker: dict[str, str] = {}
+    for sym in cohort:
+        days = per_ticker.get(sym) or per_ticker.get(sym.replace("-", "."))
+        if days:
+            newest_per_ticker[sym] = days[-1]
     out["sessions"] = sorted({d for days in per_ticker.values() for d in days})
 
     # The frontier is the mode of the newest-session distribution.  Ties are
@@ -338,10 +429,17 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
         counts[day] = counts.get(day, 0) + 1
     frontier_day = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
     out["at_frontier"] = counts[frontier_day]
-    out["behind_frontier"] = sum(c for d, c in counts.items() if d < frontier_day)
+    # Cohort members with no readable session at all are behind by
+    # definition: they are in the registry, a sync is responsible for them,
+    # and "no bars" must not read as "not counted".
+    no_sessions = [sym for sym in cohort if sym not in newest_per_ticker]
+    out["behind_frontier"] = (
+        sum(c for d, c in counts.items() if d < frontier_day) + len(no_sessions)
+    )
     out["ahead_frontier"] = sum(c for d, c in counts.items() if d > frontier_day)
     out["lagging_tickers"] = sorted(
-        sym for sym, day in newest_per_ticker.items() if day < frontier_day)
+        [sym for sym, day in newest_per_ticker.items() if day < frontier_day]
+        + no_sessions)
 
     # --- newest / oldest, and the two ages -------------------------------- #
     try:
@@ -392,19 +490,104 @@ def archive_status(root: str, *, today: Optional[datetime] = None) -> dict:
     # 10k+ parquet files on every rerun would be far too slow for a sidebar metric.
     # A missing or drifting manifest reports 0 bars rather than a wrong number.
     try:
-        import pandas as pd
-
-        manifest = os.path.join(root, "manifest.csv")
-        if os.path.isfile(manifest):
-            # ``engine="pyarrow"`` reads this manifest ~5x faster than the C engine
-            # (measured on the 571MB daily manifest: 1.85s -> 0.38s for the two
-            # columns this needs), and the sidebar recomputes it on every rerun.
-            frame = pd.read_csv(manifest, usecols=["bars"], engine="pyarrow")
+        # One column of the Parquet manifest; the CSV fallback reads the same
+        # column.  The sidebar recomputes this on every rerun, which is why
+        # the manifest is Parquet at all.
+        frame = read_manifest(root, columns=["bars"])
+        if frame is not None and "bars" in frame.columns:
             out["bars"] = int(frame["bars"].sum())
     except Exception:  # noqa: BLE001 - a cosmetic metric must never break the page
         logger.debug("archive bar total unavailable: %s", root, exc_info=True)
         out["bars"] = 0
     return out
+
+
+def latest_available_bar(*, timeframe: object = DEFAULT_TIMEFRAME,
+                         now: Optional[datetime] = None):
+    """The newest bar timestamp Yahoo could serve right now, per resolution.
+
+    The freshness target for :func:`needs_sync`, and the reason it is a
+    *timestamp* rather than a date: a session-date check calls an archive
+    synced at 09:35 "current" all day, so a scan at 15:00 scores a tape
+    five hours stale while reporting nothing wrong.  What "latest" means
+    depends on the resolution:
+
+    * **Intraday** -- the last completed minute of the current session, or
+      the final bar (15:59 ET) once the session has closed.  Before the
+      open it is the previous weekday's final bar.
+    * **Daily** -- today's bar (stamped at the 09:30 open) once the session
+      has opened, else the previous weekday's bar.  Yahoo publishes today's
+      daily bar during the session, so an archive holding only yesterday
+      is behind by one bar even mid-session.
+
+    Weekdays stand in for trading days, as everywhere in this module: a
+    holiday therefore reads as "behind" until the next weekday's bar
+    exists, which costs one idempotent sync that finds nothing -- the safe
+    direction, and the same trade the weekday counters already make.
+    """
+    import pandas as pd  # noqa: PLC0415 - sync otherwise stays pandas-free
+
+    tf = resolve_timeframe(timeframe)
+    moment = now or datetime.now(tz=EASTERN)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=EASTERN)
+    day = moment.date()
+    # Walk back to the most recent weekday whose session has opened (or
+    # closed): today before the open still belongs to the previous weekday.
+    open_dt, _close_dt = session_bounds(day)
+    if day.weekday() >= 5 or moment < open_dt:
+        day -= timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    if tf.bars_per_session == 1:
+        open_dt, _close_dt = session_bounds(day)
+        return pd.Timestamp(open_dt)
+    settled = _session_settled_after(day)
+    if moment >= settled:
+        return settled
+    # Mid-session: the last completed minute.  Floored to the minute so a
+    # check at 10:00:30 targets the 10:00 bar, not a bar that cannot exist.
+    return pd.Timestamp(moment).tz_convert("UTC").floor("min") - pd.Timedelta(minutes=1)
+
+
+def needs_sync(root: str, *, timeframe: object = DEFAULT_TIMEFRAME,
+               now: Optional[datetime] = None) -> bool:
+    """True when the archive at ``root`` ends before the latest available bar.
+
+    The cheap freshness gate for callers that update the archive as a side
+    effect of reading it -- the Scan tab, which scores the whole cohort and
+    would otherwise rank tickers against a tape that ended whenever the
+    archive was last synced.  It compares **bar timestamps**, not session
+    dates: the cohort frontier (the mode of per-ticker newest bars, ties
+    towards the older bar -- the same definition ``archive_status`` uses,
+    for the same reason: the union maximum is decided by the 24/7
+    instruments) against :func:`latest_available_bar` for the resolution.
+    An archive synced at 09:35 therefore reads as behind at 15:00 intraday,
+    where the old date check called it current all day.  Computed from
+    :meth:`PanelStore.newest_bars` alone -- one ``timestamp``-column scan
+    of each ticker's newest partition, ~0.4s on either archive.
+
+    A missing or empty archive needs syncing by definition -- there is
+    nothing to score -- and an unreadable one is reported rather than
+    guessed at, then treated as needing sync: the downloader's incremental
+    run is the repair path either way, and scoring a corrupt archive
+    silently is the worse failure.
+    """
+    import pandas as pd  # noqa: PLC0415 - sync otherwise stays pandas-free
+
+    try:
+        newest = PanelStore(root).newest_bars()
+    except Exception:  # noqa: BLE001 - an unreadable archive must not read as current
+        logger.warning("archive staleness check failed: %s", root, exc_info=True)
+        return True
+    if not newest:
+        return True
+    counts: dict = {}
+    for ts in newest.values():
+        counts[ts] = counts.get(ts, 0) + 1
+    frontier = max(counts.items(), key=lambda kv: (kv[1], -kv[0].timestamp()))[0]
+    target = latest_available_bar(timeframe=timeframe, now=now)
+    return pd.Timestamp(frontier) < pd.Timestamp(target)
 
 
 def _count_unreadable_partitions(root: str) -> tuple:
@@ -420,14 +603,10 @@ def _count_unreadable_partitions(root: str) -> tuple:
     archive -- which is why :func:`archive_integrity` is a separate call rather
     than part of :func:`archive_status`.
     """
-    from .store import _iter_partition_files
-
     n = 0
     tickers: set[str] = set()
     for sym, _day, path in _iter_partition_files(root):
         try:
-            import pyarrow.parquet as pq
-
             pq.ParquetFile(path).read()
         except Exception:  # noqa: BLE001 - any failure means "not readable"
             logger.warning("unreadable partition: %s", path, exc_info=True)
@@ -465,16 +644,12 @@ def archive_integrity(root: str) -> dict:
     Returns a dict with ``n_partitions``, ``n_unreadable``, ``unreadable``
     (the offending paths) and ``unreadable_tickers``.
     """
-    from .store import _iter_partition_files
-
     total = 0
     bad: list[str] = []
     tickers: set[str] = set()
     for sym, _day, path in _iter_partition_files(root):
         total += 1
         try:
-            import pyarrow.parquet as pq
-
             pq.ParquetFile(path).read()
         except Exception:  # noqa: BLE001 - any failure means "not readable"
             logger.warning("unreadable partition: %s", path, exc_info=True)
@@ -550,7 +725,11 @@ def run_sync(
         Optional explicit symbol subset.  Omit for the whole index.
     on_progress
         Optional ``callback(batches_done, batches_total, line)`` invoked as output
-        arrives, so a UI can render progress without polling.
+        arrives, so a UI can render progress without polling.  It runs on the
+        pump thread, so a Streamlit caller gets that thread attached to its
+        script-run context first (see the attach at the pump's start);
+        otherwise a fresh thread has no session context and element updates
+        raise ``NoSessionContext``.
     timeout_s
         Optional wall-clock cap.  Exceeding it kills the child and returns a failed
         result -- a sync left running forever would hold a Streamlit session open.
@@ -649,13 +828,36 @@ def run_sync(
     started = datetime.now()
 
     def _pump() -> None:
+        # The minute downloader numbers batches *per date chunk* (Yahoo caps a
+        # 1m request at ~7 days, so a 29-day lookback is 4 chunks), restarting
+        # at ``batch 1/22`` for each one.  Accumulate across chunks -- when the
+        # numbering restarts under the same total, bank the finished chunk --
+        # so ``batches_done``/``batches_total`` and every ``on_progress`` call
+        # are monotonic (1..88) instead of sawtoothing 1..22 four times, which
+        # read as the bar restarting (or the download looping) mid-run.  The
+        # daily downloader emits a single chunk, so it is unaffected.
+        chunk_offset = 0
+        chunk_done = 0
+        chunk_total = 0
         for line in _iter_lines(proc):
             lines.append(line)
             ev = parse_progress(line)
             if ev and ev[0] == "batch":
-                result.batches_done, result.batches_total = ev[1], ev[2]
+                done, total = ev[1], ev[2]
+                if total != chunk_total or done < chunk_done:
+                    # A new chunk (different total, or numbering restarted):
+                    # bank the chunk that just finished, if any.
+                    if chunk_total and chunk_done >= chunk_total:
+                        chunk_offset += chunk_total
+                    chunk_done, chunk_total = 0, total
+                chunk_done = max(chunk_done, done)
+                result.batches_done = chunk_offset + chunk_done
+                result.batches_total = chunk_offset + chunk_total
             elif ev and ev[0] == "stat":
                 setattr(result, ev[1], ev[2])
+            elif ev and ev[0] == "stats":
+                for _name, _value in ev[1].items():
+                    setattr(result, _name, _value)
             elif ev and ev[0] == "elapsed":
                 result.elapsed_s = ev[1]
             if on_progress is not None:
@@ -665,6 +867,23 @@ def run_sync(
                     logger.warning("sync progress callback failed", exc_info=True)
 
     pump = threading.Thread(target=_pump, daemon=True)
+    if on_progress is not None:
+        # The callback renders UI (the app's progress bar), and Streamlit
+        # elements enqueue through the *calling* thread's script-run context.
+        # A fresh thread has none, so every update raised ``NoSessionContext``
+        # and the bar never moved.  Attach the caller's context before the
+        # thread starts -- the same pattern Streamlit's own spinner uses for
+        # its timer thread.  Best-effort: a core-only install (no Streamlit)
+        # or a non-Streamlit caller simply has no context to attach, and the
+        # callback then fails-and-logs exactly as it did before.
+        try:
+            from streamlit.runtime.scriptrunner import (  # noqa: PLC0415 - optional [app] extra, probed lazily
+                add_script_run_ctx,
+            )
+
+            add_script_run_ctx(pump)
+        except Exception:  # noqa: BLE001 - progress is cosmetic; never block a sync on it
+            logger.debug("could not attach script-run context to sync pump", exc_info=True)
     pump.start()
 
     timed_out = False
@@ -696,14 +915,25 @@ def run_sync(
         result.error = "downloader exited with code {}".format(result.returncode)
 
     if result.ok:
-        # Repair the index in-process.  Cheap next to the download, and it means a
-        # button-driven sync can never leave a drifted manifest behind.
+        # Repair the index in-process **only when it has actually drifted**.
+        # The downloader flushes its batched manifest on exit (including on
+        # error) and verifies it before returning, so a successful run leaves
+        # a consistent index behind -- rebuilding it anyway re-reads every
+        # partition on disk to recompute fingerprints the flush just wrote.
+        # Measured on the daily archive: 134s of a 160s two-ticker sync, which
+        # is why a Scan-triggered update appeared to do nothing -- the bars
+        # landed in the first ~20s and the tab then sat silent through the
+        # rebuild.  ``verify_manifest`` (one directory walk, ~7s) is the cheap
+        # check that decides; a drifted index -- an interrupted earlier run --
+        # still gets its rebuild, so a button-driven sync can never leave one
+        # behind.
         try:
-            manifest = os.path.join(root, "manifest.csv")
-            if os.path.isfile(manifest):
-                store = PanelStore(root)
-                store.rebuild_manifest()
+            if read_manifest(root, columns=["ticker"]) is not None:
+                if not verify_manifest(root)["consistent"]:
+                    logger.warning(
+                        "manifest drifted after sync; rebuilding: %s", root)
+                    PanelStore(root).rebuild_manifest()
         except Exception:  # noqa: BLE001 - the bars are safe even if the index is not
-            logger.warning("manifest rebuild failed after sync: %s", root,
+            logger.warning("manifest check/rebuild failed after sync: %s", root,
                            exc_info=True)
     return result

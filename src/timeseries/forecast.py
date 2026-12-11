@@ -18,6 +18,7 @@ observations is the failure mode this project exists to avoid.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
@@ -314,8 +315,6 @@ def selection_aware_test(
 
 def _norm_sf(z: float) -> float:
     """Upper-tail probability of a standard normal, without a scipy dependency."""
-    import math
-
     if z <= 0:
         return 1.0
     # Abramowitz & Stegun 7.1.26 via erfc; accurate to ~1e-7 in the range used here.

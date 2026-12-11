@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7.0"]
+dev = ["pytest>=7.0", "ruff>=0.14.0"]
 # Data download and the Streamlit dashboard are not needed to run the package or its
 # tests, so they stay out of the core dependency set.
 app = [
@@ -45,6 +45,36 @@ app = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+# Ruff is the linter this repo's ``# noqa`` comments were already written for
+# (BLE001 blind-except, E402 module-import-not-at-top, PLC0415 import-outside-
+# top-level, SLF001 private-member-access, S310 url-open, N802 yfinance-style
+# names) -- but nothing enforced them, so the comments were decoration.  The
+# rule set below is exactly the codes the codebase already annotates; E501
+# (line-too-long) is deliberately excluded because the repo's long lines are
+# prose-bearing docstrings and test literals, and reformatting them is churn
+# with no signal.  ``app.py``/``src/``/download scripts are clean under it;
+# tests and ``scripts/repair_parquet.py`` carry documented per-file ignores
+# for the patterns that are their job (see below).
+[tool.ruff]
+target-version = "py310"
+line-length = 88
+
+[tool.ruff.lint]
+select = ["E", "F", "BLE", "PLC0415", "SLF001", "S310", "N802"]
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests exec app.py bodies and stub Streamlit/yfinance: function-local imports
+# keep the stub namespace explicit, private-member access is the point (the
+# helpers under test are private by design), and blind-except assertions need
+# the exception object.  Each site that matters still carries its own noqa.
+"tests/**" = ["PLC0415", "SLF001", "BLE001"]
+# The repair script is a byte-level search tool: every ``except Exception``
+# is a candidate-insertion trial that must not abort the search, and its
+# compact one-liner style is load-bearing for the search loops.  It is
+# covered by tests/test_repair_parquet.py; restyling it is a separate change.
+"scripts/repair_parquet.py" = ["BLE001", "E701", "E702", "PLC0415"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

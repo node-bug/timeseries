@@ -44,7 +44,7 @@ from timeseries.progression import (
 )
 from timeseries.timeframes import get_timeframe
 
-from apphelpers import app_block, app_source, load_app_functions
+from apphelpers import app_block, load_app_functions
 from session_bars import session_bars
 
 

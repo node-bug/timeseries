@@ -147,7 +147,7 @@ def warm_up() -> None:
         rng = np.random.default_rng(0)
         with numba_guard():
             stumpy.mass(rng.normal(size=16), rng.normal(size=256), normalize=True)
-    except Exception:  # pragma: no cover
+    except Exception:  # noqa: BLE001 - a warm-up failure must never stop startup  # pragma: no cover
         pass
 
 
@@ -423,7 +423,9 @@ def top_matches(
     window shorter than the profile, or a degenerate input) is kept out of the
     percentile population, so one bad window cannot inflate every reported rank.
     """
-    from .matching import Match, non_max_suppression
+    # Local import: matching imports this module at top level, so the reverse
+    # edge would be circular.  This is the one direction that must stay lazy.
+    from .matching import Match, non_max_suppression  # noqa: PLC0415
 
     if res.n_windows == 0:
         return []

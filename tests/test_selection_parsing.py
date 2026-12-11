@@ -705,7 +705,7 @@ class TestBrushTriggersASearch:
         every rerun and re-trigger the search each time.
         """
         source = app_source()
-        resolve = source.index("# ---------------- Use the selection's own length")
+        source.index("# ---------------- Use the selection's own length")
         guard = source.index("st.session_state.get(forecast_applied_key())")
         # The guard lives in _forecast_run, which is defined before main(); the
         # ordering that matters is within each function, not across the file.

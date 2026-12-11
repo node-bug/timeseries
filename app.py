@@ -87,7 +87,13 @@ _TZ_COMPONENT = stc.declare_component(
 from timeseries import fetch as F  # noqa: E402
 from timeseries import matching as M  # noqa: E402
 from timeseries import matrix_profile as MP  # noqa: E402
-from timeseries.backtest import pattern_walk_forward, walk_forward  # noqa: E402
+from timeseries.backtest import walk_forward  # noqa: E402
+from timeseries.pattern import (  # noqa: E402
+    DEFAULT_MIN_MOVE_SHARE,
+    DEFAULT_PATTERN_HORIZON,
+    DEFAULT_PATTERN_LENGTH,
+    find_repeated_patterns,
+)
 from timeseries.features import FEATURE_COLUMNS  # noqa: E402
 from timeseries.forecast import forecast_paths, forecast_paths_multi  # noqa: E402
 from timeseries.markov import (  # noqa: E402
@@ -95,14 +101,30 @@ from timeseries.markov import (  # noqa: E402
     MIN_TRAIN_BARS,
     fit_markov,
     forecast_markov,
-    markov_states as _engine_markov_states,
     markov_walk_forward,
+)
+# Figure builders + label helpers, extracted from this file (see
+# timeseries.markov_figures).  Re-exported under their original names so the
+# tab body below is unchanged; the test suite imports them from the library
+# module directly instead of exec'ing them out of this file.
+from timeseries.markov_figures import (  # noqa: E402
+    MARKOV_HISTORY_BARS,
+    MARKOV_RUN_KEY,
+    MARKOV_SIGNATURE_KEY,
+    _markov_return_label,
+    build_markov_figure,
+    build_markov_matrix_figure,
+    build_markov_strip_figure,
+    build_markov_walk_forward_figure,
+    markov_state_labels,
+    markov_train_bars,
 )
 from timeseries import panel as PNL  # noqa: E402
 from timeseries.panel import PanelSearch  # noqa: E402
 from timeseries.pipeline import (  # noqa: E402
     DEFAULT_K, Pipeline, horizons_for,
 )
+from timeseries.pipeline import pipeline_from_frame as _uncached_pipeline_from_frame  # noqa: E402
 from timeseries.progression import (  # noqa: E402
     MAX_PROGRESSION_LENGTH,
     ProgressionSweep,
@@ -372,6 +394,51 @@ def stamp_labels(timestamps: Any, *, key: object = None) -> List[str]:
     return labels
 
 
+def axis_tick_labels(timestamps: Any, *, key: object = None) -> List[str]:
+    """Axis tick labels for a run of bars, left to right: the date only where it changes.
+
+    **An axis is not a caption.**  :func:`stamp_label` prints the full
+    ``September 3, 2026 09:30`` because a caption naming one bar owes the reader
+    the whole instant.  Repeated on every tick of an intraday axis, that date is
+    the same string eight times over -- width spent saying nothing, on the one
+    place in the chart that can least afford it.  So an intraday tick prints the
+    clock time only (``09:35``), except the **first** tick and any tick whose
+    calendar date in the display zone differs from the previous tick's, which
+    print the full stamp.  The reader still learns where one day ends and the
+    next begins, and learns it exactly once per day.
+
+    ``timestamps`` must be in axis order (left to right): "the previous tick" is
+    the previous element, so a caller holding ticks out of order has to sort
+    first -- the forecast/progression builders collect their ticks, sort them,
+    and only then format.
+
+    Daily is unchanged: one bar is a whole session, so there is no clock to
+    fall back to and every tick is already just the date (see
+    :func:`stamp_label`).  Hover stamps are likewise unchanged -- they come from
+    :func:`stamp_labels`, not from here, so hovering a bar still prints its full
+    date and time.
+    """
+    values = list(timestamps)
+    if _tf(key).bars_per_session == 1:
+        return [stamp_label(v, key=key) for v in values]
+
+    zone = display_zone(key)
+    out: List[str] = []
+    prev_day: Any = None
+    for v in values:
+        stamp = pd.Timestamp(v)
+        if pd.isna(stamp):
+            out.append("—")
+            continue
+        local = stamp.tz_convert(zone) if stamp.tzinfo is not None else stamp
+        if local.date() != prev_day:
+            out.append(local.strftime("%B %-d, %Y %H:%M"))
+            prev_day = local.date()
+        else:
+            out.append(local.strftime("%H:%M"))
+    return out
+
+
 def stamp_span(lo: object, hi: object, *, key: object = None) -> str:
     """``"2026-09-03 → 2026-09-30"`` -- the ``a → b`` half the captions open with."""
     return "{} → {}".format(stamp_label(lo, key=key), stamp_label(hi, key=key))
@@ -514,6 +581,38 @@ def _proj_ticktext(anchor_ts: pd.Timestamp, offsets: Sequence[int], *,
     for o in offsets:
         t = (anchor_ts + pd.Timedelta(minutes=int(o))).tz_convert(zone)
         out.append(t.strftime("%H:%M"))
+    return out
+
+
+def _proj_axis_ticktext(anchor_ts: pd.Timestamp, offsets: Sequence[int], *,
+                        key: object = None) -> List[str]:
+    """Projection tick labels under the same rule as the history ticks.
+
+    :func:`_proj_ticktext` prints bare clock times, which is right for a
+    projection that stays inside the anchor's session.  But a projection can
+    cross midnight in the display zone, and then a bare ``00:05`` after a
+    ``23:55`` reads as *earlier* than the bar before it.  So the first
+    projected tick that lands on a new display-zone date prints the full
+    stamp instead -- the same "date where it changes" rule
+    :func:`axis_tick_labels` applies to the history, seeded with the anchor's
+    own date so the comparison is against the bar the projection grows out of
+    rather than against nothing.
+
+    ``offsets`` must be in ascending order, as every caller passes them.
+    """
+    if _tf(key).key != "1m":
+        return _proj_ticktext(anchor_ts, offsets, key=key)
+    zone = display_zone(key)
+    anchor_local = anchor_ts.tz_convert(zone) if anchor_ts.tzinfo is not None else anchor_ts
+    prev_day = anchor_local.date()
+    out = []
+    for o in offsets:
+        t = (anchor_ts + pd.Timedelta(minutes=int(o))).tz_convert(zone)
+        if t.date() != prev_day:
+            out.append(t.strftime("%B %-d, %Y %H:%M"))
+            prev_day = t.date()
+        else:
+            out.append(t.strftime("%H:%M"))
     return out
 
 
@@ -1214,12 +1313,12 @@ CHANNEL_LABELS = FEATURE_COLUMNS
 #: matcher claims should be able to see what a chain remembering one bar can do,
 #: without that comparison pushing the working tabs down.
 #:
-#: **"Pattern WF" is appended after "Markov", last of all.**  Same reason, one step
-#: later: it is the Backtest tab's experiment with the cost model removed, and
-#: appending it at the end is the only insertion that leaves every existing chart's
-#: element id alone.
+#: **"Pattern" is appended after "Markov", last of all.**  Same reason, one step
+#: later: it replaces the former "Pattern WF" tab in the same final slot, so
+#: appending it at the end is the only insertion that leaves every existing
+#: chart's element id alone.
 TAB_ORDER = ("Scan", "Price", "Projection", "Forecast", "Live",
-             "Panel", "Quality", "Backtest", "Markov", "Pattern WF")
+             "Panel", "Quality", "Backtest", "Markov", "Pattern")
 
 # How much tape the Price tab shows, in trading sessions.
 #
@@ -1609,8 +1708,10 @@ TAB_GUIDE: Dict[str, str] = {
         "measured. At `0` the net mean is reported as `NaN`, not as an optimistic "
         "zero.\n"
         "* **Warm-up bars** — history each step is allowed to see before it can "
-        "predict. Must leave at least one window plus one horizon after it.\n"
-        "* **Max steps** — predictions to make. Each step **re-searches the whole "
+        "predict. Must leave at least one window plus one horizon after it. The "
+        "run then covers every remaining bar — there is no step budget to tune, "
+        "because a truncated run is a prefix of the full one and its early hit "
+        "rate is the noisiest part of the path. Each step **re-searches the whole "
         "library**, so this tab is far slower than a single match.\n\n"
         "**The four numbers**\n\n"
         "| Metric | Meaning |\n"
@@ -1687,44 +1788,61 @@ TAB_GUIDE: Dict[str, str] = {
         "**Next:** *Backtest*, for whether the matcher clears this baseline out of "
         "sample."
     ),
-    "Pattern WF": (
-        "### 9. The Backtest experiment with the cost model removed\n\n"
-        "This tab is *Backtest* without fees, lift, a bootstrap interval or a "
-        "permutation p-value: the same matcher, the same stride rule, the same "
-        "no-peeking contract, reported as a hit rate and a path. It exists so a "
-        "reader can watch the running hit rate move step by step rather than "
-        "reading one pooled number off the Backtest tab.\n\n"
-        "**How each step works**\n\n"
+    "Pattern": (
+        "### 9. The single most-repeated pattern, and what followed it\n\n"
+        "Every other tab starts from a window you chose. This one starts from the "
+        "archive itself: it finds the one 10-bar shape that recurs most often in "
+        "this ticker's tape, then plots that shape (top panel) and the 40 bars "
+        "after every recurrence of it (bottom panel) -- one ticker, one chart.\n\n"
+        "**How the patterns are found**\n\n"
         "```\n"
-        "step i:  the matcher may only see bars [0, i)\n"
-        "          it predicts the direction of the return over [i, i+horizon)\n"
-        "          that prediction is scored against what actually happened\n"
-        "          the next step starts far enough ahead to share no bar\n"
+        "matrix profile at 10 bars:  every window's closest analogue\n"
+        "rank by that distance, one pattern apart  ->  most-repeated first\n"
+        "verify each candidate with the full matcher (both feature legs,\n"
+        "  your amplitude weight, session closures censored)\n"
+        "keep only patterns with at least 3 verified recurrences\n"
         "```\n\n"
-        "Steps are spaced by `max(horizon, window length / 2)` bars -- the same "
-        "rule *Backtest* uses -- so consecutive predictions share no bar and the "
-        "hit rate is a count of independent observations, not of overlapping "
-        "windows.\n\n"
+        "A matrix profile records each window's *closest* analogue, so "
+        "\"most repeated\" means \"the windows whose closest analogue is closest\" -- "
+        "the standard motif definition. The occurrence count beside each pattern is "
+        "the other half of the claim: how many verified recurrences it actually has.\n\n"
+        "**Scale: shape vs amplitude.** Matching z-scores every window, so shape "
+        "distance alone cannot tell a flat wiggle from a violent swing -- left "
+        "ungated, the ranking returns flat, no-move windows. Two controls fix "
+        "that. *Scale matching* = **Shape (any size)** verifies with the "
+        "amplitude term off, so the same shape counts at any size -- scaled in "
+        "or out -- and each recurrence's scale factor (its range over the "
+        "representative's) is shown in the table. *Amplitude (same size)* "
+        "keeps the sidebar amplitude weight, demanding recurrences that moved "
+        "about as far. *Min move* then excludes flat tape outright: a window "
+        "whose high-low range is below that share of the typical range never "
+        "enters the search. It defaults to 150% -- on 1-minute tape a lower "
+        "gate still returns near-median quiet shapes whose continuations look "
+        "like no move. Set it to 0% to include flat windows again.\n\n"
         "**The chart**\n\n"
-        "* **Bars** -- one per scored step: a hit or a miss.\n"
-        "* **Line** -- the running hit rate, the mean of the hits so far. It can "
-        "only move in steps of 1/n and ends on the pooled rate the metrics "
-        "report.\n"
-        "* **Dashed line** -- chance. A sign has two values, so chance is a flat "
-        "50% -- not `1 / states`. That is the *Markov* tab's line, for an "
-        "eight-way prediction; copying it here would draw 12.5% under a two-way "
-        "prediction and make a useless matcher look like it was beating chance.\n\n"
-        "**A step with too few matches is skipped, not scored as a miss.** Its "
-        "row carries no prediction, and the hit rate is computed over the steps "
-        "that were actually scored. Scored as a miss it would silently convert "
-        "\"no evidence\" into \"the matcher was wrong\", which is the opposite "
-        "claim. The match counts are in the *Every step* table so the two can be "
-        "told apart.\n\n"
-        "**Nothing runs until the button is pressed.** Every step re-searches "
-        "the library, so the run is button-gated: changing any control "
-        "invalidates the previous result and returns you to the prompt.\n\n"
-        "**Next:** *Backtest*, for the same experiment with costs, lift and a "
-        "permutation p-value attached."
+        "* **Top panel** -- the pattern itself: the representative's 10 bars "
+        "rebased to 0% at its final bar, at its true size.\n"
+        "* **Pale traces (bottom)** -- one per recurrence: the 40 bars after that "
+        "occurrence, rebased to 0% at the pattern's final bar. Offset 0 is that "
+        "final bar itself. If the pale traces fan out and cancel, the bold median "
+        "hugs 0% -- that means recurrences disagreed, not that nothing moved; "
+        "read the fan and the top panel. Both panels share one axis.\n"
+        "* **Bold line** -- the median continuation across the recurrences.\n"
+        "* **Band** -- the middle half (25th-75th percentile) of the continuations. "
+        "A wide band means the recurrences went different ways; a narrow one means "
+        "they agreed.\n"
+        "* **Dashed line** -- 0%: no move after the pattern.\n\n"
+        "Occurrences whose 40 bars would cross an overnight closure, or run past "
+        "the end of the archive, are censored rather than plotted -- a continuation "
+        "that straddles a closure measures the gap, not the pattern.\n\n"
+        "**Descriptive, not predictive.** This tab reports what *happened* after "
+        "each repeated shape in this archive. It makes no out-of-sample claim: "
+        "whether a shape predicts anything is the *Backtest* tab's question, and "
+        "a pattern that recurs often can still be followed by noise.\n\n"
+        "**Nothing runs until the button is pressed.** The search scores every "
+        "10-bar window and then verifies each candidate, so it is button-gated: "
+        "changing any control invalidates the previous result.\n\n"
+        "**Next:** *Backtest*, for whether matching predicts direction out of sample."
     ),
 }
 
@@ -1916,8 +2034,7 @@ CONTROL_GLOSSARY = """
 | **Run match** | Executes the search. Results are never cached, because the query is chosen interactively. | every time the query or any parameter changes |
 | **Horizon (bars)** | (Backtest) How many bars ahead each step predicts. | longer = easier to call, more at stake |
 | **Round-trip fee (bps)** | (Backtest) Cost charged once per prediction. A [[TIMEFRAME]] [[SYMBOL]] round trip is typically 1–3 bps. | set it above 0 before believing any net number |
-| **Warm-up bars** | (Backtest) History each step may see before predicting. | must leave a window plus a horizon |
-| **Max steps** | (Backtest) Number of predictions. Each re-searches the library, so this is slow. | raise for a tighter confidence interval |
+| **Warm-up bars** | (Backtest) History each step may see before predicting. The run then covers every remaining bar — there is no step budget to tune. | must leave a window plus a horizon |
 
 **There is no "how much history to download" control, on purpose.** Yahoo serves roughly
 30 days of 1-minute bars and no more, so a shorter fetch is never more accurate — it
@@ -1960,7 +2077,7 @@ GLOSSARY = """
 # =============================================================================== #
 def fetch_ticker_cached(symbol: str, *, refresh: bool = False,
                         timeframe: object = None,
-                        write: bool = True) -> "F.FetchResult":
+                        write: bool = False) -> "F.FetchResult":
     """Download every available bar for ``symbol``, reusing this session's fetch.
 
     ``@st.cache_data`` is deliberately *not* used here: a network call returns a
@@ -1999,18 +2116,25 @@ def fetch_ticker_cached(symbol: str, *, refresh: bool = False,
     without this the newest, most interesting session would stay frozen at whatever it
     looked like on the first click.
 
-    Bars are written to the partitioned Parquet archive on disk as soon as they are
-    fetched, so the data survives Streamlit reruns (which recreate the in-memory
-    ``_fetch_store`` dict) and is visible to other sessions and tabs.  The in-memory
-    store is retained so the same fetch is not re-downloaded on every brush.  The
-    write uses ``policy="flag"``: a re-fetch whose content differs from what is stored
-    leaves the existing partition untouched and increments a revision count instead of
-    overwriting it, so a retro-adjusted day is flagged rather than silently destroyed.
+    **The archive is written only from the sidebar.**  By default this helper
+    downloads into the in-memory store and touches nothing on disk, so a
+    caller that merely wants bars to chart -- the Live poll, the page-load
+    fallback in :func:`main` -- cannot grow or rewrite the archive as a side
+    effect of reading it.  The one caller that passes ``write=True`` is the
+    sidebar **Fetch** path (:func:`resolve_ticker`, driven by the sidebar
+    ticker input and the recent-ticker buttons), where downloading *is* the
+    request: there the bars are persisted to the partitioned Parquet archive
+    so they survive Streamlit reruns (which recreate the in-memory
+    ``_fetch_store`` dict) and are visible to other sessions and tabs.  The
+    write uses ``policy="flag"``: a re-fetch whose content differs from what
+    is stored leaves the existing partition untouched and increments a
+    revision count instead of overwriting it, so a retro-adjusted day is
+    flagged rather than silently destroyed.  The bulk cohort update is the
+    sidebar's other writer, **Sync archive now** (:func:`render_archive_sync`),
+    which shells out to the downloader; no tab body writes the archive.
 
-    ``write=False`` skips the archive write.  The Scan tab passes it because a scan
-    is a read-only operation over hundreds of tickers: writing each fetch would
-    rewrite the daily manifest (579 MB, 4.2M rows) once per ticker, which is the
-    entire cost of a daily scan.
+    The in-memory store is retained either way, so the same fetch is not
+    re-downloaded on every brush.
     """
     store = _fetch_store()
     tf = resolve_timeframe(timeframe if timeframe is not None else ACTIVE_TIMEFRAME[0])
@@ -2025,7 +2149,12 @@ def fetch_ticker_cached(symbol: str, *, refresh: bool = False,
         # Persist fetched bars to the partitioned Parquet archive on disk.
         # This ensures data survives Streamlit reruns (which recreate the in-memory
         # _fetch_store dict) and is available to other sessions/tabs.
-        panel_root = panel_root_for(timeframe)
+        # ``tf.key``, not the raw ``timeframe`` argument: the argument may be
+        # ``None`` (meaning "whatever is active"), and ``panel_root_for(None)``
+        # re-reads the active resolution -- which is the same answer today but
+        # a second place for the root and the fetch to disagree if the active
+        # resolution changes between the two calls.
+        panel_root = panel_root_for(tf.key)
         PanelStore(panel_root).write(
             symbol, result.frame, policy=MERGE_POLICY, timeframe=tf.key,
         )
@@ -2220,6 +2349,17 @@ SCAN_PATH_KEY = "scan_path"
 #: Session-state key for the Scan tab's **frozen closest match**.
 SCAN_MATCH_KEY = "scan_match"
 
+#: Session-state key for the parameters the last Scan click froze --
+#: ``(recent_bars, projection_bars, amplitude_weight)``.  The sliders are
+#: live widgets: moving one reruns the fragment, and without this snapshot
+#: the poll would score the *new* values and the reader would watch a full
+#: re-scan happen under a slider drag.  Only a Scan click writes it; every
+#: poll reads it, so a slider change alone never re-scores -- it takes
+#: effect on the next click.  The pinned moments are *not* part of the
+#: snapshot: each charted ticker pins its own (see :func:`scan_pinned_anchor`),
+#: so there is no shared moment for the snapshot to carry.
+SCAN_PARAMS_KEY = "scan_params"
+
 
 def live_state_key(symbol: str, base: str) -> str:
     """Session-state key for one piece of Live-tab state, per symbol.
@@ -2300,11 +2440,26 @@ def scan_pinned_anchor(
     symbol: str,
     recent_bars: int,
 ) -> Tuple[Optional[pd.Timestamp], Optional[pd.Timestamp]]:
-    """The Scan tab's pinned ``(anchor, history_start)``, as timestamps.
+    """One Scan ticker's pinned ``(anchor, history_start)``, as timestamps.
 
-    Mirrors :func:`live_pinned_anchor`.  Both values are moments, never bar
-    indices, so the pin survives archive refreshes and the frozen projection
-    stays attached to the same moment while the tape rolls past it.
+    Mirrors :func:`live_pinned_anchor`, keyed per ticker: the pin is taken
+    from *this ticker's own* tape (the pipeline it was scored on), never from
+    the sidebar symbol's.  Both values are moments, never bar indices, so the
+    pin survives archive refreshes and the frozen projection stays attached
+    to the same moment while the tape rolls past it.
+
+    **Per ticker, because the shared pin could not roll.**  The pin used to be
+    taken once from the sidebar symbol and resolved in every charted ticker's
+    tape.  Where it resolved, the anchor sat at the sidebar symbol's last bar
+    -- a moment that drifts *forward* relative to a ticker whose tape ends
+    earlier, and that ages out of a rolling window on its own schedule -- so
+    the left edge and the anchor slid on every poll instead of holding still
+    while the tape grew past them.  Where it did not resolve, the chart fell
+    back to the ticker's tail, re-anchoring on every poll.  Either way the
+    tape did not roll the way the Live tab's does: pinned at the left, growing
+    to the right, projection frozen in place.  Pinning each ticker on its own
+    tape at the moment it is scored is what makes the two tabs draw the same
+    chart.
     """
     anchor_key = scan_state_key(symbol, SCAN_ANCHOR_KEY)
     start_key = scan_state_key(symbol, SCAN_HIST_START_KEY)
@@ -2910,6 +3065,8 @@ def build_price_figure(pipe: Pipeline, view_start: int, view_stop: int,
     # The label itself is the resolution's: ``09:30`` intraday, a bare date on daily.
     # Every daily bar shares one stamp, so printing the time would repeat one constant
     # across the axis and imply the bars move within a day.  See :func:`stamp_label`.
+    # Intraday ticks print the clock only, with the full stamp on the first tick
+    # and wherever the display-zone date changes -- see :func:`axis_tick_labels`.
     step = max(1, (view_stop - view_start) // 8)
     ticks = list(range(view_start, view_stop, step))
     if ticks and ticks[-1] != view_stop - 1:
@@ -2919,8 +3076,8 @@ def build_price_figure(pipe: Pipeline, view_start: int, view_stop: int,
         showgrid=True, gridcolor="rgba(128,128,128,0.15)", automargin=True,
         tickmode="array",
         tickvals=ticks,
-        ticktext=[stamp_label(pipe.bars["timestamp"].iloc[i], key=pipe.timeframe)
-                  for i in ticks],
+        ticktext=axis_tick_labels(
+            pipe.bars["timestamp"].iloc[ticks], key=pipe.timeframe),
         # Half a bar of padding keeps the first and last labels off the axis ends,
         # where they would otherwise be clipped by the plot border.
         range=[view_start - 0.5, view_stop - 0.5],
@@ -3242,7 +3399,7 @@ def static_serving_enabled() -> bool:
     project's own config has been merged in and would then report the wrong answer.
     """
     try:
-        from streamlit import config as _st_config
+        from streamlit import config as _st_config  # noqa: PLC0415 - read at call time, see docstring
 
         return bool(_st_config.get_option("server.enableStaticServing"))
     except Exception:  # noqa: BLE001 - an unreadable option must not break the chart
@@ -3368,7 +3525,7 @@ def render_clamped_pan_chart(fig: go.Figure, *, height: int,
         return
 
     try:
-        from plotly.offline import get_plotlyjs
+        from plotly.offline import get_plotlyjs  # noqa: PLC0415 - lazy: a missing bundle degrades, see below
 
         plotly_bundle = get_plotlyjs()
     except Exception:  # noqa: BLE001 - a missing bundle must not take the tab down
@@ -3806,6 +3963,44 @@ def _closest_match_path(close: np.ndarray, path: Any) -> Optional[np.ndarray]:
     return (window / base - 1.0) * 100.0
 
 
+def _closest_match_window(close: np.ndarray, path: Any) -> Optional[np.ndarray]:
+    """The best match's own window, in percent from its anchor close.
+
+    The ``length`` bars that were matched -- ``starts[0]`` through its anchor
+    bar -- rebased to the match's own anchor close, exactly as
+    :func:`_closest_match_path` rebases what followed it.  Drawn ending on the
+    query's anchor bar, it is the evidence for the match: the shape that was
+    actually compared, laid over the tape it was compared against.
+
+    ``None`` -- never an exception -- for every way it can come up empty, on
+    the same terms as :func:`_closest_match_path`: no match survived, the
+    stored ``start`` is outside the series, or a close in the window is
+    missing or non-positive.  Index 0 is the closest match for the same
+    best-first reason that function documents.
+    """
+    close = np.asarray(close, dtype=float)
+    starts = np.asarray(getattr(path, "starts", np.empty(0)), dtype=np.int64)
+    if starts.size == 0 or close.ndim != 1 or close.size == 0:
+        return None
+
+    length = int(getattr(path, "length", 0) or 0)
+    if length <= 0:
+        return None
+    start = int(starts[0])
+    match_anchor = start + length - 1
+    if start < 0 or match_anchor >= close.size:
+        return None
+
+    base = float(close[match_anchor])
+    if not np.isfinite(base) or base <= 0:
+        return None
+
+    window = close[start:match_anchor + 1]
+    if window.size != length or not np.isfinite(window).all():
+        return None
+    return (window / base - 1.0) * 100.0
+
+
 def _freeze_closest_match(close: np.ndarray, path: Any) -> Dict[str, Any]:
     """The closest match's own forward series, frozen as a **value**.
 
@@ -3832,12 +4027,24 @@ def _freeze_closest_match(close: np.ndarray, path: Any) -> Dict[str, Any]:
     legitimate answer, and one that must *stay* ``None``.  Re-deriving it on a
     later archive could resurrect the line on a bar that is not the one that was
     matched, which is the same bug wearing a different hat.
+
+    **The matched window itself is frozen with it**, under ``window``, for the
+    same reason and in the same unit: the bars that were compared, in percent
+    from the match's own anchor close (see :func:`_closest_match_window`).
+    It is drawn on the left of the anchor bar, ending where the forward
+    series begins, so the two halves meet at the anchor -- the shape that
+    matched, then what followed it.  A record frozen by an older
+    build has no ``window`` key; :func:`_frozen_or_rebuilt_match_window`
+    treats that as absent rather than as a different forecast, so such a
+    session still draws the left half, rebuilt from the current archive.
     """
     series = _closest_match_path(close, path)
+    window = _closest_match_window(close, path)
     return {
         "length": int(getattr(path, "length", 0) or 0),
         "horizon": int(getattr(path, "horizon", 0) or 0),
         "series": None if series is None else np.asarray(series, dtype=float),
+        "window": None if window is None else np.asarray(window, dtype=float),
     }
 
 
@@ -3900,6 +4107,36 @@ def _frozen_or_rebuilt_match(
     return _closest_match_path(close, path)
 
 
+def _frozen_or_rebuilt_match_window(
+    frozen: Optional[Dict[str, Any]],
+    close: np.ndarray,
+    path: Any,
+) -> Optional[np.ndarray]:
+    """The closest match's own window: the frozen one if there is one.
+
+    The twin of :func:`_frozen_or_rebuilt_match` for the left half of the
+    dotted line, and under the same rules: a usable frozen record wins, a
+    frozen ``window`` of ``None`` stays ``None``, and anything else is rebuilt
+    from the current archive.
+
+    One difference, and it is deliberate: a usable record with **no**
+    ``window`` key at all -- frozen by a build that predates the left half --
+    is rebuilt rather than read as ``None``.  The forward series treats a
+    missing key as an absent series because that record's series *was* the
+    whole record; here the key's absence means the half did not exist yet, so
+    rebuilding it is the only way an older session draws it at all.  The
+    rebuild reads the current archive at ``path.starts[0]``, which is the
+    same approximation the forward fallback already makes for such a session.
+    """
+    if isinstance(frozen, dict) and _frozen_match_is_usable(frozen, path) \
+            and "window" in frozen:
+        window = frozen.get("window")
+        if window is None:
+            return None
+        return np.asarray(window, dtype=float)
+    return _closest_match_window(close, path)
+
+
 def build_forecast_path_figure(
     pipe: Pipeline,
     path: Any,
@@ -3915,6 +4152,7 @@ def build_forecast_path_figure(
     frozen_match: Optional[Dict[str, Any]] = None,
     units: str = "percent",
     separator: str = "first_projected",
+    show_match_window: bool = False,
 ) -> go.Figure:
     """A window of real tape, then the projected path.
 
@@ -3928,6 +4166,18 @@ def build_forecast_path_figure(
     It defaults to ``True`` for the shared reference/forecast charts and is set
     to ``False`` on the *Live* tab, which shows only the single closest match
     rather than any aggregate.
+
+    ``show_match_window`` additionally draws the matched window itself -- the
+    ``length`` bars that were compared, rebased to the match's own anchor
+    close -- as a faint dotted orange segment ending on the anchor bar, so
+    the closest-match line runs continuously from the shape that matched into
+    what followed it, with the projection drawn at full strength and the
+    evidence behind it deliberately quieter.  It defaults to ``False`` and only the *Live* and
+    *Scan* tabs ask for it: there the dotted line *is* the projection, so its left half is
+    the evidence for the whole chart, whereas the shared charts already draw
+    the query window as their blue history and a second dotted copy of the
+    match's window would only crowd it.  The segment is clipped to the
+    history's extent, so it never reaches left of the first bar on screen.
 
     ``units`` is ``"percent"`` (the default) or ``"price"``.  In percent the
     history is rebased to the same ``0%`` anchor as the projection -- the close
@@ -4236,6 +4486,53 @@ def build_forecast_path_figure(
         if best is not None:
             best_y = (base * (1 + best / 100.0) if units == "price"
                       else np.asarray(best, dtype=float))
+            if show_match_window:
+                # **The matched window, on the left of the anchor bar.**  The
+                # forward series starts at offset 0 -- the anchor -- so on its
+                # own the dotted line begins exactly where the evidence ends.
+                # The window that was matched, ending on that same anchor
+                # point, is drawn before it: the shape that matched, then what
+                # followed it.  Both halves are in percent from the match's
+                # own anchor close, so the join is exact -- the window's last
+                # point and the forward series' first are the same 0%.
+                #
+                # **Deliberately fainter than the projection.**  The left half
+                # is context -- *why* this window matched -- while the right
+                # half is the claim, so it is drawn thinner and at reduced
+                # opacity, with no legend entry of its own.  It is a separate
+                # trace rather than the first points of the projection trace
+                # for exactly that reason: one trace has one width and one
+                # colour, so a single concatenated line could not fade.
+                #
+                # **Clipped to the history's extent.**  The window is ``length``
+                # bars ending on the anchor, and the history on screen may be
+                # shorter than that (a short *Recent bars* pin, or a tape that
+                # has rolled past the pinned start), so the segment is cut at
+                # the first bar drawn rather than reaching left of the axis.
+                # A window that ends before the history starts draws nothing.
+                match_window = _frozen_or_rebuilt_match_window(
+                    frozen_match, pipe.close, path)
+                if match_window is not None:
+                    win = np.asarray(match_window, dtype=float)
+                    win_x = projection_anchor - win.size + 1 \
+                        + np.arange(win.size, dtype=np.int64)
+                    keep = win_x >= hist_start
+                    if keep.any():
+                        win_y = (base * (1 + win / 100.0) if units == "price"
+                                 else win)
+                        win_stamps = stamp_labels(
+                            pipe.bars["timestamp"].iloc[
+                                int(win_x[keep][0]):projection_anchor + 1],
+                            key=pipe.timeframe)
+                        fig.add_trace(go.Scatter(
+                            x=win_x[keep], y=win_y[keep], mode="lines",
+                            line=dict(color="rgba(255,127,14,0.45)", width=1,
+                                      dash="dot"),
+                            name="closest match window",
+                            showlegend=False,
+                            hovertemplate=best_hover,
+                            customdata=win_stamps,
+                        ))
             fig.add_trace(go.Scatter(
                 x=proj_x, y=best_y, mode="lines",
                 line=dict(color="#ff7f0e", width=1.5, dash="dot"),
@@ -4321,13 +4618,20 @@ def build_forecast_path_figure(
         tickvals.append(value)
         ticktext.append(label)
 
-    for i in ticks:
-        _add_tick(i, stamp_label(pipe.bars["timestamp"].iloc[i], key=pipe.timeframe))
+    # **History ticks are formatted as one left-to-right run**, so the
+    # date-on-change rule in :func:`axis_tick_labels` sees the ticks in axis
+    # order: clock times only, with the full stamp on the first tick and
+    # wherever the display-zone date changes.  The anchor joins that run when
+    # the history does not already carry it (the *Live*/*Scan* case, where the
+    # tape runs past the frozen anchor), so the boundary is formatted against
+    # the tick before it exactly as every other history tick is.
+    hist_tick_positions = list(ticks)
     if not history_labels_anchor:
-        # The boundary, named by the history's own label so both halves of the
-        # axis agree on what a bar looks like.
-        _add_tick(anchor_tick, stamp_label(anchor_ts, key=pipe.timeframe))
-    for o, label in zip(proj_offsets, _proj_ticktext(anchor_ts, proj_offsets, key=pipe.timeframe)):
+        hist_tick_positions = sorted(hist_tick_positions + [anchor_tick])
+    for i, label in zip(hist_tick_positions, axis_tick_labels(
+            pipe.bars["timestamp"].iloc[hist_tick_positions], key=pipe.timeframe)):
+        _add_tick(i, label)
+    for o, label in zip(proj_offsets, _proj_axis_ticktext(anchor_ts, proj_offsets, key=pipe.timeframe)):
         # **A projected tick that lands on a position the history already has
         # is dropped.**  Both sides label the same x-position, so keeping both
         # would print two labels on one bar -- the same mistake as the anchor's,
@@ -4640,13 +4944,14 @@ def _render_search_controls(scope: str) -> Dict[str, Any]:
     with st.expander("Search settings — {}".format(scope), expanded=False,
                      icon="⚙"):
         k = st.slider(
-            "k matches", min_value=1, max_value=120, value=10, step=1,
+            "k matches", min_value=1, max_value=120, value=30, step=1,
             key="{}_k".format(scope),
             help="How many historical windows to keep *after* suppression, capped. "
-                 "This is the effective sample size for the evidence table. If that "
-                 "table comes back grey, this is the first control to raise — it must "
-                 "reach *Min matches for evidence* (default 30). Larger k also means "
-                 "a lower percentile, i.e. rarer matches.",
+                 "This is the effective sample size for the evidence table. It "
+                 "defaults to 30 so the table can clear *Min matches for evidence* "
+                 "(default 30) on the first run; below that floor every row is "
+                 "withheld. Larger k also means a lower percentile, i.e. rarer "
+                 "matches.",
         )
         n_baseline = st.number_input(
             "Baseline windows", min_value=100, max_value=5000, value=400, step=50,
@@ -4681,8 +4986,9 @@ def _render_search_controls(scope: str) -> Dict[str, Any]:
                  "after changing any control above.",
         )
         hint(
-            "Nothing runs until you press this. Results stay empty on purpose rather "
-            "than showing numbers from an earlier window."
+            "Brushing a new window runs the search automatically. Press this to "
+            "re-run after changing a control above. Results stay empty on purpose "
+            "rather than showing numbers from an earlier window."
         )
     return {
         "k": int(k),
@@ -4770,9 +5076,17 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
     @st.fragment(run_every=60)
     def _live_poll_fragment() -> None:
         # Refresh the pipeline so new bars from Yahoo are actually fetched.
-        # Without refresh=True the cache never hits and the archive stays
-        # frozen at load time (see test_fetch_store_survives_a_rerun).
-        nonlocal pipe  # type: ignore - reassignment in nested scope
+        # Without refresh=True the cache never hits and the tape stays
+        # frozen at load time (see test_fetch_store_survives_a_rerun).  The
+        # poll fetches for display only (``write=False``, the default):
+        # updating the archive is the sidebar's job alone, so a background
+        # poll must not rewrite it every minute behind the reader's back.
+        # ``anchor_ts``/``hist_start_ts`` must be declared here too: the
+        # aged-out branch below reassigns them, and without the declaration
+        # Python makes them locals for the whole fragment body -- so the
+        # first read of the pinned moments raises UnboundLocalError before
+        # the branch is ever reached.
+        nonlocal pipe, anchor_ts, hist_start_ts  # type: ignore - reassignment in nested scope
         try:
             new_bars = fetch_ticker_cached(symbol, refresh=True, timeframe=_tf().key)
             # Rebuild the pipeline from the refreshed frame.  **The package's
@@ -4780,7 +5094,6 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
             # above** -- a poll exists to pick up bars the cache does not have, so
             # routing it through the cache would serve the very frame the refresh
             # just replaced.
-            from timeseries.pipeline import pipeline_from_frame
             pipe = pipeline_from_frame(
                 "{}@{}".format(symbol, _tf().key),
                 new_bars.frame,
@@ -4794,13 +5107,32 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
         # **The pinned moments are resolved against the *refreshed* pipeline.**
         # They are moments, so this is the same bar every time -- but the
         # index it lands on is not, which is exactly why the moment is what
-        # was stored.  A pin that has aged out of the archive is reported
-        # rather than silently re-anchored on a different bar.
+        # was stored.  A pin that has aged out of the archive -- Yahoo's
+        # rolling 29-day window eventually drops the pinned bars -- cannot
+        # be honoured, and warning forever would leave the tab permanently
+        # blank.  So the pin (and the frozen projection built on it) is
+        # dropped and re-taken against the refreshed tape: the one case
+        # where re-anchoring is honest, because the bar it would anchor on
+        # no longer exists to be anchored on.
         projection_anchor = resolve_bar_index(pipe, anchor_ts)
         hist_start = resolve_bar_index(pipe, hist_start_ts)
-        if projection_anchor is None or hist_start is None:
-            st.warning("The pinned starting bar is no longer in the archive.")
-            return
+        if projection_anchor is None or hist_start is None \
+                or hist_start > projection_anchor:
+            if pipe is None or pipe.n_bars == 0:
+                st.warning("The pinned starting bar is no longer in the archive.")
+                return
+            for _key in (live_state_key(symbol, LIVE_ANCHOR_KEY),
+                         live_state_key(symbol, LIVE_HIST_START_KEY),
+                         live_state_key(symbol, "live_recent_bars_width"),
+                         live_state_key(symbol, LIVE_PATH_KEY),
+                         live_state_key(symbol, LIVE_MATCH_KEY)):
+                st.session_state.pop(_key, None)
+            anchor_ts, hist_start_ts = live_pinned_anchor(pipe, symbol, recent_bars)
+            projection_anchor = resolve_bar_index(pipe, anchor_ts)
+            hist_start = resolve_bar_index(pipe, hist_start_ts)
+            if projection_anchor is None or hist_start is None:
+                st.warning("The pinned starting bar is no longer in the archive.")
+                return
 
         # **The projection is frozen: computed once, then reused.**  It is computed
         # against the *pinned* window -- the bars the reader is actually looking at --
@@ -4862,7 +5194,9 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
         #
         # **The frozen series is handed over with the path**, so the orange
         # trace is drawn as it was captured rather than re-read from the
-        # archive that has since rolled.
+        # archive that has since rolled.  ``show_match_window`` extends that
+        # same dotted line to the left of the anchor bar with the matched
+        # window itself, frozen in the same record.
         fig = build_forecast_path_figure(
             pipe,
             path,
@@ -4875,6 +5209,7 @@ def render_live_tab(pipe: Pipeline, symbol: str, *,
             frozen_match=frozen_match,
             units="price",
             separator="anchor",
+            show_match_window=True,
         )
 
         # ``config`` is passed explicitly rather than left to the default: the
@@ -4908,11 +5243,61 @@ def _scan_tickers() -> List[str]:
     """Every ticker present in the panel archive for the active resolution.
 
     Read from the on-disk Parquet archive rather than re-downloading each name,
-    so a scan is cheap and works offline once the archive is built.
+    so a scan is cheap and works offline once the archive is built.  The scan
+    never updates the archive: bringing it current is the sidebar sync's job
+    (see :func:`render_archive_sync`), and a scan over a stale archive ranks
+    tickers as of the last sidebar sync -- which is the honest answer to
+    "what does the archive say", and the only one a read-only scan can give.
     """
     root = panel_root_for(_tf())
     store = PanelStore(root)
     return store.tickers()
+
+
+def _scan_frame(ticker: str, tf: Any) -> Optional[pd.DataFrame]:
+    """Bars for one scan ticker, from the panel archive only.
+
+    **The archive is the scan's only source.**  :func:`_scan_tickers`
+    enumerates tickers from the on-disk Parquet archive, so scoring reads
+    that same archive: re-downloading every name from Yahoo made the whole
+    scan hostage to the network (and to the optional ``yfinance`` extra) --
+    one outage, rate limit or missing install emptied every ticker and the
+    tab reported "No ticker could be scored" even though the archive already
+    held the bars.  Reading the archive is also what the tab promises
+    ("works offline once the archive is built") and it is far cheaper: no
+    per-ticker HTTP round trip, and no per-ticker archive rewrite.
+
+    There is deliberately **no Yahoo fallback**.  Updating the archive --
+    downloading missing sessions, or fetching a ticker the archive cannot
+    serve -- is possible only from the sidebar (the **Sync archive now**
+    button and the **Fetch** control; see :func:`render_archive_sync` and
+    :func:`resolve_ticker`).  A scan that downloaded on the side would grow
+    the archive as a side effect of ranking it, and a reader who pressed
+    Scan to *look* at the archive would find it changed underneath them.
+    A ticker the archive holds nothing for is simply skipped (``no_bars``),
+    and the empty-scan warning names the sidebar sync as the remedy.
+
+    Returns ``None`` when the archive holds no bars for the ticker, so the
+    caller can record *why* the ticker was skipped instead of guessing.
+
+    **Slim read.**  :meth:`PanelStore.load_scan_frame` reads only
+    ``[timestamp, close]`` from this ticker's own directory.  The scan
+    scores ~500 tickers, and the full :meth:`PanelStore.load` walks the
+    whole archive tree per ticker even when asked for one name -- measured
+    at ~0.25s per ticker on the minute archive, ~130s of a scan spent
+    stat'ing other tickers' partitions.  Nothing the scan draws or scores
+    reads open/high/low/volume, so the slim frame builds the identical
+    pipeline; see that method for the measurement.
+    """
+    try:
+        archived = PanelStore(panel_root_for(tf.key)).load_scan_frame(ticker)
+    except Exception:  # noqa: BLE001 - skip tickers the archive cannot serve
+        logger.warning("scan archive read failed for %s; ticker skipped",
+                       ticker, exc_info=True)
+        return None
+    if archived is None or archived.empty:
+        return None
+    return archived
 
 
 def _scan_one_ticker(
@@ -4920,24 +5305,35 @@ def _scan_one_ticker(
     recent_bars: int,
     projection_bars: int,
     amplitude_weight: float,
+    *,
+    reasons: Optional[Dict[str, int]] = None,
 ) -> Optional[Tuple[str, Any, Pipeline]]:
     """Build a forecast path for one ticker, or ``None`` if it cannot be scored.
 
     Returns ``(ticker, path, pipe)`` so the caller can rank and chart.
 
-    **Always fetches fresh Yahoo data** (``refresh=True``) so each poll picks
-    up newly arrived tape bars, exactly as the Live tab does.  The fetch is
-    read-only (``write=False``): a scan must not rewrite the archive, because
-    on daily each write rewrites the 579 MB manifest once per ticker.
+    Bars come from :func:`_scan_frame` -- the panel archive the ticker list
+    was read from, and nothing else.  The scan never downloads and never
+    writes: updating the archive is the sidebar's job alone, so a scan works
+    offline on whatever the archive currently holds.
+
+    ``reasons``, when given, is a plain ``dict`` the caller owns: each skip
+    increments one counter (``no_bars``, ``not_ready``, ``too_short``,
+    ``no_match``) so an empty scan can say *why* nothing scored instead of
+    blaming the slider values.  It is mutated from worker threads, which is
+    safe for distinct-key increments under the GIL in practice here -- the
+    counts are diagnostic, not load-bearing.
     """
     tf = _tf()
-    try:
-        bars = fetch_ticker_cached(ticker, refresh=True, timeframe=tf.key,
-                                   write=False)
-        frame = bars.frame
-    except Exception:  # noqa: BLE001 - skip tickers that fail to load
-        logger.warning("scan fetch failed for %s; ticker skipped", ticker,
-                       exc_info=True)
+
+    def _skip(reason: str) -> None:
+        if reasons is not None:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        logger.debug("scan skipped %s (%s)", ticker, reason)
+
+    frame = _scan_frame(ticker, tf)
+    if frame is None or frame.empty:
+        _skip("no_bars")
         return None
 
     scan_pipe = pipeline_from_frame(
@@ -4947,7 +5343,11 @@ def _scan_one_ticker(
         timeframe=tf,
     )
 
-    if scan_pipe is None or not scan_pipe.ready or scan_pipe.n_bars < recent_bars:
+    if scan_pipe is None or not scan_pipe.ready:
+        _skip("not_ready")
+        return None
+    if scan_pipe.n_bars < recent_bars:
+        _skip("too_short")
         return None
 
     path = forecast_path_for(
@@ -4962,6 +5362,7 @@ def _scan_one_ticker(
     )
 
     if path is None:
+        _skip("no_match")
         return None
 
     return ticker, path, scan_pipe
@@ -4981,12 +5382,28 @@ def render_scan_tab(pipe: Pipeline, symbol: str, *,
 
     **The scan runs only when the reader presses Scan.**  After that, the
     fragment auto-refreshes every 60 seconds but only re-fetches the tape for
-    the already-selected top ticker and redraws its chart -- it never re-scans
-    all tickers again.  The anchor and history start are pinned as *moments*
-    (timestamps), not bar indices, so the existing tape stays put while new
-    bars append to the right.  The projection and its closest match are frozen
-    as values computed once against the pinned window, so every poll draws the
-    same forecast while the blue tape grows past it.
+    the already-selected top tickers and redraws their charts -- it never
+    re-scans all tickers again.  Each charted ticker pins its own anchor and
+    history start as *moments* (timestamps), not bar indices, taken from its
+    own tape at the moment it was scored, so the existing tape stays put
+    while new bars append to the right.  The projection and its closest
+    match are frozen as values computed once against the pinned window, so
+    every poll draws the same forecast while the blue tape grows past it --
+    the same rolling tape the Live tab draws.
+
+    **Pressing Scan never updates the archive.**  The scan *scores* the panel
+    archive exactly as the sidebar left it -- no sync, no write-through
+    fetch -- so the ranking is computed against the archive as it stands,
+    and bringing it current stays the sidebar sync button's job alone.  A
+    stale archive therefore ranks tickers as of the last sidebar sync; that
+    is the honest consequence of a read-only scan, and the empty-scan
+    warnings below name the sidebar sync as the remedy rather than
+    downloading behind the reader's back.  The *poll* is different: like the
+    Live poll it fetches fresh bars for display only (``write=False``), so
+    the charted tapes roll with the market without rewriting the archive
+    the ranking was computed from.  A poll whose fetch fails falls back to
+    the archive frame, so an offline poll redraws the tape it has rather
+    than blanking the chart.
     """
     st.subheader("Scan — top tickers by closest match distance")
 
@@ -5011,17 +5428,28 @@ def render_scan_tab(pipe: Pipeline, symbol: str, *,
                  "applied to every ticker in the scan.",
         )
 
-    # **The pinned moments are resolved against the *current* pipeline.**  They
-    # are moments, so this is the same bar every time -- but the index it lands
-    # on is not, which is exactly why the moment is what was stored.
-    anchor_ts, hist_start_ts = scan_pinned_anchor(pipe, symbol, recent_bars)
-
     @st.fragment(run_every=60)
     def _scan_poll_fragment() -> None:
         # The full scan across all tickers runs only when the reader clicks Scan.
         # Auto-refresh polls just re-fetch the tape for each already-selected
-        # top ticker and redraw its chart.
+        # top ticker and redraw its chart, exactly as the Live poll does.
+        #
+        # **The sliders do not drive the poll.**  Moving a slider reruns this
+        # fragment with the new values in hand, and scoring those values here
+        # would re-scan the whole archive under a slider drag -- the reader
+        # asked to *look* at different settings, not to pay for them.  So the
+        # parameters are frozen into session state at the click (see
+        # ``SCAN_PARAMS_KEY``) and every non-click pass -- poll or slider
+        # change alike -- redraws with the frozen values.  A slider change
+        # takes effect on the next Scan click, and only then.  The pinned
+        # moments are not frozen here: each ticker pins its own, in
+        # ``_draw_scan_chart``, from its own tape.
         if not st.button("Scan", key="scan_button", type="primary"):
+            frozen = st.session_state.get(SCAN_PARAMS_KEY)
+            if frozen is not None:
+                f_recent, f_proj, f_amp = frozen[:3]
+            else:
+                f_recent, f_proj, f_amp = recent_bars, projection_bars, amplitude_weight
             # No scan has been run yet (or the reader changed a control and the
             # fragment re-ran without a click).  Show any previously scanned
             # tickers' charts so the tapes keep rolling, but do not start a new
@@ -5029,28 +5457,50 @@ def render_scan_tab(pipe: Pipeline, symbol: str, *,
             tickers = st.session_state.get("scan_top_tickers") or []
             if tickers:
                 for ticker in tickers:
-                    _draw_scan_chart(recent_bars, projection_bars, amplitude_weight,
-                                     anchor_ts, hist_start_ts, force_rescan=False,
-                                     ticker=ticker)
+                    _draw_scan_chart(f_recent, f_proj, f_amp,
+                                     force_rescan=False, ticker=ticker)
             else:
-                _draw_scan_chart(recent_bars, projection_bars, amplitude_weight,
-                                 anchor_ts, hist_start_ts, force_rescan=False)
+                _draw_scan_chart(f_recent, f_proj, f_amp,
+                                 force_rescan=False)
             return
 
+        # Freeze the clicked parameters before scoring, so the charts drawn
+        # below and every later poll agree on which question was asked.
+        st.session_state[SCAN_PARAMS_KEY] = (
+            recent_bars, projection_bars, amplitude_weight)
+
+        # Score the archive exactly as it stands.  Updating it -- syncing
+        # missing sessions or fetching a ticker it cannot serve -- is the
+        # sidebar's job alone; a scan that downloaded here would change the
+        # archive as a side effect of ranking it.
         tickers = _scan_tickers()
         st.caption("Scanning {} tickers from the panel archive…".format(len(tickers)))
 
         scored: List[Tuple[str, Any, Pipeline]] = []
+        # Why tickers were skipped, counted by ``_scan_one_ticker`` so an empty
+        # scan can name the cause (no bars in the archive, too short, no match)
+        # instead of always blaming the slider values.
+        skip_reasons: Dict[str, int] = {}
         with st.spinner("Matching {} bars and projecting {} ahead across {} tickers…".format(
                 recent_bars, projection_bars, len(tickers))):
-            # Parallel: each ticker is an independent fetch + match, so run them
-            # concurrently.  ``fetch_ticker_cached`` and ``pipeline_from_frame`` are
-            # process-wide caches, and Numba's OpenMP layer (preloaded by
-            # ``timeseries._threading``) is threadsafe, so concurrent scoring is safe.
-            with ThreadPoolExecutor(max_workers=64) as pool:
+            # Parallel, but only a little: each ticker is an independent
+            # archive read + match, yet the match itself is a Numba-parallel
+            # STUMPY kernel that already uses every core -- and
+            # ``numba_guard`` serialises those kernels across threads, so
+            # extra workers only queue on the lock while their reads contend
+            # for the same disk.  Measured on the minute archive, 64 workers
+            # were *slower* than serial (24s vs 15s for 48 tickers); 2-4
+            # workers overlap the reads with the scoring without the
+            # contention.  ``pipeline_from_frame`` is a process-wide cache,
+            # and Numba's OpenMP layer (preloaded by
+            # ``timeseries._threading``) is threadsafe, so concurrent scoring
+            # is safe.
+            with ThreadPoolExecutor(
+                    max_workers=max(1, min(4, os.cpu_count() or 1))) as pool:
                 futures = {
                     pool.submit(_scan_one_ticker, ticker, recent_bars,
-                                projection_bars, amplitude_weight): ticker
+                                projection_bars, amplitude_weight,
+                                reasons=skip_reasons): ticker
                     for ticker in tickers
                 }
                 for future in as_completed(futures):
@@ -5071,8 +5521,40 @@ def render_scan_tab(pipe: Pipeline, symbol: str, *,
         top = scored[:SCAN_TOP_COUNT]
 
         if not top:
-            st.warning("No ticker could be scored with these settings. Try shorter "
-                       "Recent bars or a smaller Projection bars value.")
+            # Name the actual cause.  The old message always blamed the
+            # sliders, which sent readers shortening bars that were never the
+            # problem when every fetch had failed or the archive was empty.
+            if not tickers:
+                st.warning(
+                    "No tickers found in the panel archive for {} ({}). Build "
+                    "it from the sidebar (**Sync archive now**), then scan "
+                    "again.".format(
+                        _tf().label, panel_root_for(_tf().key)))
+            elif skip_reasons.get("no_bars", 0) == len(tickers):
+                st.warning(
+                    "No ticker could be scored: none of the {} archive tickers "
+                    "returned bars. Check the panel archive at {}, or update "
+                    "it from the sidebar (**Sync archive now**), then scan "
+                    "again.".format(len(tickers),
+                                     panel_root_for(_tf().key)))
+            elif skip_reasons.get("too_short", 0) + skip_reasons.get("not_ready", 0) \
+                    == len(tickers):
+                st.warning(
+                    "No ticker could be scored: every archive ticker is too "
+                    "short for a {}-bar pattern ({} skipped). Try shorter "
+                    "Recent bars.".format(recent_bars, len(tickers)))
+            elif skip_reasons.get("no_match", 0) == len(tickers):
+                st.warning(
+                    "No ticker could be scored: no historical match with a "
+                    "complete {}-bar forward path was found. Try a smaller "
+                    "Projection bars value.".format(projection_bars))
+            else:
+                detail = ", ".join(
+                    "{}: {}".format(k, v) for k, v in sorted(skip_reasons.items()))
+                st.warning(
+                    "No ticker could be scored with these settings ({}). Try "
+                    "shorter Recent bars or a smaller Projection bars "
+                    "value.".format(detail or "no tickers scored"))
             return
 
         st.caption("Showing top {} of {} scored tickers, ranked by closest match "
@@ -5088,30 +5570,60 @@ def render_scan_tab(pipe: Pipeline, symbol: str, *,
             st.divider()
             st.subheader("Scan — {}".format(ticker))
             _draw_scan_chart(recent_bars, projection_bars, amplitude_weight,
-                             anchor_ts, hist_start_ts, force_rescan=True,
+                             force_rescan=True,
                              ticker=ticker, path=path, scan_pipe=scan_pipe)
 
     _scan_poll_fragment()
+
+
+def _scan_poll_frame(ticker: str) -> Optional[pd.DataFrame]:
+    """Fresh bars for one charted ticker's poll, for display only.
+
+    The poll fetches from Yahoo exactly as the Live poll does --
+    ``fetch_ticker_cached(..., refresh=True)`` with the default
+    ``write=False``, so the archive the scan ranked is never rewritten
+    behind the reader's back -- and falls back to the panel archive frame
+    when the fetch comes back empty or raises.  The fallback is what keeps
+    an offline poll drawing the tape it has instead of blanking every
+    chart: the archive frame is the same bars the ticker was scored on,
+    so the frozen projection still sits on the tape it was frozen against.
+
+    Returns ``None`` only when neither source has bars.
+    """
+    try:
+        fetched = fetch_ticker_cached(ticker, refresh=True, timeframe=_tf().key)
+        frame = getattr(fetched, "frame", None)
+        if frame is not None and not frame.empty:
+            return frame
+    except Exception:  # noqa: BLE001 - fall back to the archive tape below
+        logger.warning("scan poll refresh failed for %s; using archive tape",
+                       ticker, exc_info=True)
+    return _scan_frame(ticker, _tf())
 
 
 def _draw_scan_chart(
     recent_bars: int,
     projection_bars: int,
     amplitude_weight: float,
-    anchor_ts: Optional[pd.Timestamp],
-    hist_start_ts: Optional[pd.Timestamp],
     *,
     force_rescan: bool = False,
     ticker: Optional[str] = None,
     path: Any = None,
     scan_pipe: Optional[Pipeline] = None,
 ) -> None:
-    """Draw the scan chart for one ticker.
+    """Draw the scan chart for one ticker, rolling like the Live chart.
 
-    When ``force_rescan`` is False (auto-refresh poll), the ticker is read from
-    session state and only its tape is re-fetched -- the projection stays
-    frozen.  When True (just after a Scan click), the supplied path and pipe
-    are used and the projection is frozen for the first time.
+    When ``force_rescan`` is False (auto-refresh poll), the ticker is read
+    from session state and only its tape is re-fetched -- the projection
+    stays frozen.  When True (just after a Scan click), the supplied path
+    and pipe are used and the projection is frozen for the first time.
+
+    **Each ticker pins its own anchor and history start**, as moments taken
+    from its own tape when it was scored (see :func:`scan_pinned_anchor`).
+    The pin used to be taken once from the sidebar symbol and resolved in
+    every ticker's tape, which slid the anchor and the left edge on every
+    poll -- the opposite of the Live tab's fixed origin with the tape
+    growing past it.
     """
     if ticker is None:
         ticker = st.session_state.get("scan_top_ticker")
@@ -5119,18 +5631,19 @@ def _draw_scan_chart(
         return
 
     # On auto-refresh polls, re-fetch just this ticker's tape so the chart
-    # rolls with new bars.  The projection itself is not recomputed.
+    # rolls with new bars, as the Live poll does.  The projection itself is
+    # not recomputed.
+    #
+    # **The package's uncached builder, not the cached wrapper above.**  The
+    # wrapper is keyed on the ticker string alone, so routing a poll through
+    # it serves the pipeline built from the *first* frame it saw for that
+    # ticker -- the tape then never grows, however many bars have arrived
+    # since.  That is the same trap the Live poll avoids for the same
+    # reason: a poll exists to pick up bars the cache does not have.
     if not force_rescan:
-        try:
-            bars = fetch_ticker_cached(ticker, refresh=True, timeframe=_tf().key,
-                                       write=False)
-            frame = bars.frame
-        except Exception:  # noqa: BLE001 - cannot refresh, keep showing what we have
-            logger.warning("scan refresh failed for %s; keeping cached tape", ticker,
-                           exc_info=True)
-            frame = None
+        frame = _scan_poll_frame(ticker)
         if frame is not None:
-            scan_pipe = pipeline_from_frame(
+            scan_pipe = _uncached_pipeline_from_frame(
                 "scan_{}@{}".format(ticker, _tf().key),
                 frame,
                 active_length(),
@@ -5139,25 +5652,60 @@ def _draw_scan_chart(
         if scan_pipe is None or not scan_pipe.ready:
             return
 
-    # **The pinned moments are resolved against the *current* pipeline.**
-    # They are moments, so this is the same bar every time -- but the index it
-    # lands on is not, which is exactly why the moment is what was stored.
+    # **This ticker's own pin, resolved against *this* pipeline.**  The
+    # moments are this ticker's own bars, so they resolve to the same bars
+    # every poll -- but the indices they land on are not, which is exactly
+    # why the moments are what was stored.  On the click pass the pin is
+    # taken now, from the tape the ticker was just scored on, so the anchor
+    # is the last bar of the window that was matched.
+    anchor_ts, hist_start_ts = scan_pinned_anchor(scan_pipe, ticker, recent_bars)
     projection_anchor = resolve_bar_index(scan_pipe, anchor_ts)
     hist_start = resolve_bar_index(scan_pipe, hist_start_ts)
-    if projection_anchor is None or hist_start is None:
-        st.warning("The pinned starting bar is no longer in the archive.")
-        return
+    if projection_anchor is None or hist_start is None \
+            or hist_start > projection_anchor:
+        # **The pin has aged out of the rolling window** -- Yahoo's 29-day
+        # minute window eventually drops the pinned bars, exactly as on the
+        # Live tab.  Warning forever would leave the chart permanently
+        # blank, so the pin and the frozen projection built on it are
+        # dropped and re-taken against the refreshed tape: the one case
+        # where re-anchoring is honest, because the bar it would anchor on
+        # no longer exists to be anchored on.
+        if scan_pipe is None or scan_pipe.n_bars == 0:
+            st.warning("The pinned starting bar is no longer in the archive.")
+            return
+        for _key in (scan_state_key(ticker, SCAN_ANCHOR_KEY),
+                     scan_state_key(ticker, SCAN_HIST_START_KEY),
+                     scan_state_key(ticker, "scan_recent_bars_width"),
+                     scan_state_key(ticker, SCAN_PATH_KEY),
+                     scan_state_key(ticker, SCAN_MATCH_KEY)):
+            st.session_state.pop(_key, None)
+        anchor_ts, hist_start_ts = scan_pinned_anchor(
+            scan_pipe, ticker, recent_bars)
+        projection_anchor = resolve_bar_index(scan_pipe, anchor_ts)
+        hist_start = resolve_bar_index(scan_pipe, hist_start_ts)
+        if projection_anchor is None or hist_start is None:
+            st.warning("The pinned starting bar is no longer in the archive.")
+            return
 
     # **The projection is frozen: computed once, then reused.**  On a Scan
     # click we compute and store it; on auto-refresh polls we reuse the stored
     # path so the forecast stays identical while only the tape rolls.
+    #
+    # **A slider change is not a recompute trigger.**  The Live tab recomputes
+    # when its sliders move because there the sliders *are* the live controls;
+    # here they are scan parameters, frozen at the click (see
+    # ``SCAN_PARAMS_KEY``), and the poll passes the frozen values -- so a
+    # length/horizon mismatch against the *current* sliders must not re-score
+    # either.  Only a Scan click (``force_rescan``), a missing path, an
+    # unusable frozen pair, or a re-pin after the old pin aged out (which
+    # cleared the stored pair above) recomputes; anything else redraws what
+    # was frozen.
     path_key = scan_state_key(ticker, SCAN_PATH_KEY)
     match_key = scan_state_key(ticker, SCAN_MATCH_KEY)
     stored_path = st.session_state.get(path_key)
     frozen_match = st.session_state.get(match_key)
 
     if force_rescan or stored_path is None \
-            or _live_path_is_stale(stored_path, recent_bars, projection_bars) \
             or not _frozen_match_is_usable(frozen_match, stored_path):
         if path is None:
             path = forecast_path_for(
@@ -5168,7 +5716,7 @@ def _draw_scan_chart(
                 horizon=projection_bars,
                 k=1,
                 amplitude_weight=amplitude_weight,
-                window=None,
+                window=(hist_start, projection_anchor + 1),
             )
         if path is not None:
             st.session_state[path_key] = path
@@ -5193,7 +5741,10 @@ def _draw_scan_chart(
     #
     # **The frozen series is handed over with the path**, so the orange trace
     # is drawn as it was captured rather than re-read from the archive that has
-    # since rolled.
+    # since rolled.  ``show_match_window`` extends that same dotted line to
+    # the left of the anchor bar with the matched window itself, frozen in
+    # the same record -- the same treatment the Live chart gets, since a scan
+    # chart is a live-style chart for one ticker.
     fig = build_forecast_path_figure(
         scan_pipe,
         stored_path,
@@ -5206,6 +5757,7 @@ def _draw_scan_chart(
         frozen_match=frozen_match,
         units="price",
         separator="anchor",
+        show_match_window=True,
     )
     st.plotly_chart(fig, width='stretch', key="scan_chart_{}".format(ticker),
                     config=chart_config())
@@ -5457,15 +6009,18 @@ def build_progression_figure(
     hist_ticks = list(range(hist_start, n, step))
     if not hist_ticks or hist_ticks[-1] != n - 1:
         hist_ticks.append(n - 1)
-    for i in hist_ticks:
-        _add_tick(i, stamp_label(pipe.bars["timestamp"].iloc[i], key=pipe.timeframe))
+    # Same compact rule as every other axis: clock times, with the full stamp
+    # on the first tick and wherever the display-zone date changes.
+    for i, label in zip(hist_ticks, axis_tick_labels(
+            pipe.bars["timestamp"].iloc[hist_ticks], key=pipe.timeframe)):
+        _add_tick(i, label)
 
     anchor_ts = pd.Timestamp(pipe.bars["timestamp"].iloc[anchor])
     pstep = max(1, horizon // 5)
     proj_ticks = [o for o in range(0, horizon + 1, pstep) if o != 0]
     if horizon >= 1 and 1 not in proj_ticks:
         proj_ticks = sorted(proj_ticks + [1])
-    for o, label in zip(proj_ticks, _proj_ticktext(anchor_ts, proj_ticks, key=pipe.timeframe)):
+    for o, label in zip(proj_ticks, _proj_axis_ticktext(anchor_ts, proj_ticks, key=pipe.timeframe)):
         _add_tick(anchor + o, label)
 
     order = sorted(range(len(tickvals)), key=lambda k: tickvals[k])
@@ -5808,6 +6363,7 @@ def _render_forecast_path(pipe: Pipeline, symbol: str, *, length: int, horizon: 
         projection_anchor=anchor,
         hist_start=hist_start,
         hist_stop=hist_stop,
+        units="price",
     )
     st.plotly_chart(fig, width='stretch', key="forecast_path", config=chart_config())
 
@@ -5816,7 +6372,8 @@ def _render_forecast_path(pipe: Pipeline, symbol: str, *, length: int, horizon: 
         "belongs to the projection alone. To its left is the real tape: the archive's "
         "most recent {} bars, ending on the bar the projection was measured from. "
         "Beyond it is the median of where each of the {} closest matching windows went "
-        "over the following {} bars, each rebased to its own final close. The green "
+        "over the following {} bars, each scaled from its own final close onto this "
+        "ticker's price. The green "
         "band is the middle half of those {} paths; a wide band means the matches "
         "disagreed, and that disagreement is the most useful thing on this chart."
         .format(length, path.n_matches, path.horizon, path.n_matches)
@@ -5926,6 +6483,7 @@ def _render_panel_forecast_path(pipe: Pipeline, symbol: str, *, length: int,
         projection_anchor=anchor,
         hist_start=hist_start,
         hist_stop=hist_stop,
+        units="price",
     )
     st.plotly_chart(fig, width='stretch', key="forecast_path_panel",
                     config=chart_config())
@@ -5940,8 +6498,8 @@ def _render_panel_forecast_path(pipe: Pipeline, symbol: str, *, length: int,
         "Identical axes to the chart above, so the two are comparable bar for bar: "
         "same blue history, same green band, same grey boundary. The projection is "
         "the median of where the {} closest windows went over the next {} bars, "
-        "rebased to each window's own final close — which is what makes windows from "
-        "{} comparable at all.".format(
+        "each scaled from its own final close onto this ticker's price — which is "
+        "what makes windows from {} comparable at all.".format(
             ppath.n_matches, ppath.horizon, span,
         )
     )
@@ -6104,8 +6662,47 @@ def _forecast_brush_chart(pipe: Pipeline, symbol: str, n: int) -> Optional[Tuple
         "the same **Projection bars** you set on the <b>Projection</b> tab."
     )
 
-    sessions = session_spans(pipe.bars["timestamp"])
-    view_start = sessions[-active_view_sessions()][1] if sessions else 0
+    # **The view is sized for brushing, not for reading tape.**  The Price tab
+    # shows the trailing ``view_sessions`` sessions because its job is to display
+    # tape; this chart's job is to pick a window of at most ``max_query_bars``
+    # bars, so it shows a span a few times that wide.  At five sessions a
+    # 240-bar window is a sliver of the axis (and on a 24/7 instrument five
+    # Eastern days is ~7,200 bars), which made the drag the tab's only input
+    # nearly unusable.
+    #
+    # **Both edges are pinned as moments, not derived from the tail.**  A
+    # tail-relative span shifts by one on every new bar, which changes the
+    # figure spec, which changes the chart's element id, which remounts the
+    # widget and discards the selection the rerun was carrying -- the drag
+    # would send its box and the next pass would throw it away.  The pin is
+    # taken once (per symbol and resolution) as the span ending at the
+    # then-current tail and resolved back to indices each pass, so the spec
+    # holds still while the archive grows underneath it.  Bars arriving after
+    # the pin are simply not shown on this chart until the pin is re-taken; a
+    # pin that has aged out of the archive is re-taken at the then-current
+    # tail.  Selection indices are absolute bar positions, so a brush inside
+    # the pinned span resolves against the full archive regardless.
+    view_bars = max(active_max_query_bars() * 3, active_min_query_bars())
+    pin_key = state_key("forecast_brush_view_{}".format(str(symbol).upper()))
+    pinned = st.session_state.get(pin_key)
+    view_start = view_stop = None
+    if pinned is not None:
+        try:
+            pin_start_ts, pin_stop_ts = pinned
+            view_start = resolve_bar_index(pipe, pin_start_ts)
+            stop_idx = resolve_bar_index(pipe, pin_stop_ts)
+            if view_start is not None and stop_idx is not None:
+                view_stop = stop_idx + 1
+        except Exception:  # noqa: BLE001 - a malformed pin is re-taken below
+            view_start = view_stop = None
+    if view_start is None or view_stop is None or view_stop <= view_start:
+        view_stop = int(n)
+        view_start = max(0, view_stop - int(view_bars))
+        if pipe.n_bars > view_start and view_stop > view_start:
+            st.session_state[pin_key] = (
+                pipe.bars["timestamp"].iloc[view_start],
+                pipe.bars["timestamp"].iloc[min(view_stop, int(n)) - 1],
+            )
 
     # **The brush is read from this return value, then copied into session state.**
     # ``st.plotly_chart`` delivers its selection event only as the return value --
@@ -6117,7 +6714,7 @@ def _forecast_brush_chart(pipe: Pipeline, symbol: str, n: int) -> Optional[Tuple
     # once and then silently revert.
     event = st.plotly_chart(
         build_price_figure(
-            pipe, view_start, n,
+            pipe, view_start, view_stop,
             selectable=True,
             title="%s · drag a box to choose the window to forecast" % symbol,
             height=PRICE_CHART_HEIGHT,
@@ -6761,7 +7358,7 @@ def _render_forecast_evidence(pipe: Pipeline, out: Optional[Dict[str, Any]],
         # the reader looking for a chart that is not there.
         st.info(
             "**The evidence table needs a window.** Drag a box on the chart above to "
-            "choose one, then press **Run match** in *Search settings*. The fixed "
+            "choose one — brushing runs the search automatically. The fixed "
             "reference chart on the <b>Projection</b> tab needs neither — it is built "
             "from the archive's own most recent bars and is already live."
         )
@@ -6772,7 +7369,8 @@ def _render_forecast_evidence(pipe: Pipeline, out: Optional[Dict[str, Any]],
         # above are already drawn and valid, so replacing the tab would discard them.
         st.info(
             "**The evidence table needs a search run.** Press **Run match** above. "
-            "Change the window or any setting and it empties again until you search."
+            "Brushing a new window runs it automatically; changing a setting "
+            "empties it again until you search."
         )
         return
 
@@ -7002,7 +7600,6 @@ def render_archive_sync() -> None:
         # The frontier is the date **most** tickers have reached, and it is the
         # number that answers "can I trust this archive?".
         frontier = status["frontier"]
-        newest = status["newest"].strftime("%B %-d, %Y") if status["newest"] else "—"
         frontier_txt = frontier.strftime("%B %-d, %Y") if frontier else "—"
 
         # The age is counted in **trading sessions**, because the archive is
@@ -7020,7 +7617,11 @@ def render_archive_sync() -> None:
 
         at_frontier = status["at_frontier"]
         behind = status["behind_frontier"]
-        total = status["tickers"]
+        # The denominator is the cohort (constituents + held extras), not the
+        # raw on-disk ticker count: the two differ by the duplicate class-share
+        # spellings, and "505 of 529" would claim four tickers are unaccounted
+        # for when they are the same two instruments filed twice.
+        total = status.get("cohort") or status["tickers"]
 
         if status["stale"]:
             st.sidebar.warning(
@@ -7090,8 +7691,6 @@ def render_archive_sync() -> None:
     # progress update does not rebuild the whole page.
     @st.fragment(run_every=None)
     def _sync_block() -> None:
-        running = st.session_state.get(SYNC_RESULT_KEY + "_running", False)
-
         if st.session_state.get(SYNC_RESULT_KEY + "_running"):
             bar = st.sidebar.progress(0.0, text="Starting the downloader…")
             seen = {"line": ""}
@@ -7107,6 +7706,35 @@ def render_archive_sync() -> None:
                         frac,
                         text="Batch {} of {} tickers".format(done, total),
                     )
+
+            # The work itself.  This block used to define the progress callback
+            # and stop there -- the button set ``_running`` and nothing ever
+            # called ``run_sync``, cleared the flag, or stored a result, so the
+            # sidebar sat on "Syncing…" forever and no archive ever grew from
+            # the button.  ``run_sync`` shells out to the same downloader the
+            # CLI runs, so the button and the terminal stay one implementation.
+            try:
+                outcome = SYNC.run_sync(
+                    panel_root_for(),
+                    timeframe=_tf().key,
+                    on_progress=_on_progress,
+                )
+            except Exception as exc:  # noqa: BLE001 - surface, never wedge the UI
+                logger.warning("archive sync failed", exc_info=True)
+                outcome = SYNC.SyncResult(ok=False, error=str(exc))
+            finally:
+                st.session_state[SYNC_RESULT_KEY + "_running"] = False
+            st.session_state[SYNC_RESULT_KEY] = outcome
+            if outcome.ok:
+                # The panel search is cached over the archive as it was; a sync
+                # that added sessions must not leave searches reading the old
+                # snapshot until the process restarts.
+                try:
+                    load_panel_search.clear()
+                except Exception:  # noqa: BLE001 - a stale cache beats a crash
+                    logger.debug("panel search cache clear failed", exc_info=True)
+            bar.progress(1.0, text="Done")
+            st.rerun(scope="app")
 
     # The sync button is outside the fragment so it can live in the sidebar.
     running = st.session_state.get(SYNC_RESULT_KEY + "_running", False)
@@ -7135,7 +7763,7 @@ def render_archive_sync() -> None:
     result = st.session_state.get(SYNC_RESULT_KEY)
     if result is not None:
         if result.ok:
-            if result.bars_written:
+            if result.bars_written or result.sessions_written:
                 st.sidebar.success(result.summary())
             else:
                 st.sidebar.info("Already up to date — no new sessions to store.")
@@ -7997,7 +8625,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
     )
     guide("Backtest")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
     with c1:
         horizon = st.slider(
             "Horizon (bars)", min_value=5, max_value=60, value=15, step=5,
@@ -8022,15 +8650,10 @@ def render_backtest_tab(pipe: Pipeline) -> None:
             help="How much history each step is allowed to see before it may predict. "
                  "Must leave at least one window plus one horizon after it — otherwise "
                  "there is nothing to match against. Larger values mean less data per "
-                 "step but a stricter no-peeking guarantee.",
-        )
-    with c4:
-        max_steps = st.number_input(
-            "Max steps", min_value=5, max_value=200, value=40, step=5,
-            help="Number of predictions to make. Each step re-searches the library, so "
-                 "this controls runtime more than anything else. More steps narrow the "
-                 "confidence interval; a wide interval spanning the baseline is not an "
-                 "edge, however good the point estimate looks.",
+                 "step but a stricter no-peeking guarantee. The run then covers "
+                 "every remaining bar: there is deliberately no step budget to "
+                 "tune, because a truncated run is a prefix of the full one and "
+                 "its early hit rate is the noisiest part of the path.",
         )
 
     hint_html(
@@ -8055,7 +8678,7 @@ def render_backtest_tab(pipe: Pipeline) -> None:
         "stride used is printed with the results."
     )
 
-    signature = (pipe.length, int(horizon), float(fee_bps), int(warmup), int(max_steps))
+    signature = (pipe.length, int(horizon), float(fee_bps), int(warmup))
 
     if st.button(
         "Run backtest", type="primary", width='stretch',
@@ -8083,7 +8706,6 @@ def render_backtest_tab(pipe: Pipeline) -> None:
             result = walk_forward(
                 pipe, k=40, horizon=int(horizon), warmup=int(warmup),
                 fee_bps=float(fee_bps), n_perm=500, seed=0,
-                max_steps=int(max_steps),
             )
         st.session_state["bt_result"] = result
 
@@ -8188,9 +8810,8 @@ def render_backtest_tab(pipe: Pipeline) -> None:
         )
         hint(
             "Before treating this as an edge: check that the interval does not span "
-            "the {:.1%} baseline, raise *Max steps* to tighten it, and re-run with a "
-            "higher fee — a 1–3 bps round trip can easily exceed the lift.".format(
-                d["baseline_accuracy"])
+            "the {:.1%} baseline, and re-run with a higher fee — a 1–3 bps round "
+            "trip can easily exceed the lift.".format(d["baseline_accuracy"])
         )
 
     if d["fee_bps"] <= 0:
@@ -8226,274 +8847,6 @@ MARKOV_STATES = DEFAULT_STATES
 #: different prefix a day apart.  The share is stable; :func:`markov_train_bars` turns
 #: it into a prefix and floors it at the engine's own minimum.
 MARKOV_TRAIN_PCT_DEFAULT = 50
-
-#: How many trailing bars the state strip charts.
-#:
-#: Fixed rather than a control: it is a *view* width, and the tab's question is about
-#: the fitted chain rather than about how much tape is on screen.
-MARKOV_HISTORY_BARS = 400
-
-#: Session-state key holding the last completed walk-forward run.
-MARKOV_RUN_KEY = "markov_run"
-
-#: Session-state key holding the signature that run was computed against.
-MARKOV_SIGNATURE_KEY = "markov_signature"
-
-#: The state ramp, **pale to dark**, indexed by state number.
-#:
-#: A literal list rather than ``px.colors.sample_colorscale("Viridis", ...)`` because
-#: the suite ``exec``s these helpers in isolation and ``px`` is not in that namespace --
-#: a module-level call would be invisible to it and fail only under test.  Ordered pale
-#: first so the lowest state is the palest bar, which is what the tab's copy says, and
-#: sampled from Viridis so lightness falls monotonically and the ramp still reads in
-#: greyscale.
-MARKOV_STATE_RAMP: List[str] = [
-    "#fde725", "#dfe318", "#c8e020", "#addc30",
-    "#8fd744", "#6ece58", "#4ac16d", "#2eb37c",
-    "#25a488", "#1e958c", "#2a788e", "#3e4989",
-]
-
-
-def _markov_return_label(x: float) -> str:
-    """A return as basis points, or an em dash when it is not a finite number.
-
-    The same rule as :func:`bps`, written out here rather than delegated: the suite
-    ``exec``s :func:`render_markov_tab` in isolation, so a call to a helper it does not
-    name is a ``NameError`` at draw time rather than a failure to import.  ``nan`` is
-    the one value that must not reach the ``format`` -- it would print as ``nan bps``,
-    which reads as a number rather than as a missing one.
-    """
-    try:
-        v = float(x)
-    except (TypeError, ValueError):
-        return "—"
-    if not np.isfinite(v):
-        return "—"
-    return "{:+.2f} bps".format(v * 1e4)
-
-
-def markov_train_bars(train_pct: float, n_bars: int) -> int:
-    """The training prefix a *Training bars (% of bars)* choice resolves to.
-
-    Floored at :data:`MIN_TRAIN_BARS` -- but never above the archive itself.  Both
-    halves of that sentence matter: a share that falls under the floor would hand
-    :func:`fit_markov` a sample it is required to report as *insufficient*, which is a
-    control that silently does nothing; and a floor applied to an archive shorter than
-    itself would ask for more bars than exist, which is a prefix the caller cannot
-    slice.  In that case the archive *is* the prefix, and the engine says so.
-    """
-    n = max(0, int(n_bars))
-    share = int(round(n * max(0.0, min(100.0, float(train_pct))) / 100.0))
-    return max(min(int(MIN_TRAIN_BARS), n), min(share, n))
-
-
-def markov_state_labels(states: int, edges: np.ndarray) -> List[str]:
-    """One label per state, describing the return band it covers.
-
-    Built from the fitted edges rather than from the state index, because the index
-    means nothing to a reader: state 3 is "the fourth eighth of the training returns",
-    which is only useful once it says which eighth.  The outer states are open-ended,
-    so they are labelled with the tail rather than with a bound they do not have.
-    """
-    edges = np.asarray(edges, dtype=float)
-    labels = []
-    for i in range(int(states)):
-        lo = "−∞" if i == 0 else "{:+.3%}".format(float(edges[i - 1]))
-        hi = "+∞" if i >= edges.size else "{:+.3%}".format(float(edges[i]))
-        labels.append("[{}, {})".format(lo, hi))
-    return labels
-
-
-def build_markov_figure(model: Any, forecast: Any, *,
-                        labels: Optional[List[str]] = None) -> go.Figure:
-    """The propagated distribution, drawn **beside** the stationary baseline.
-
-    The baseline is not decoration and must not be dropped: any chain looks
-    predictive next to nothing, and the stationary distribution is the "what if I
-    ignored the current state entirely" control.  A forecast that barely departs from
-    it is the chain reporting that it has no opinion, which is the most common and
-    most useful thing this tab has to say.
-
-    Bars rather than a line, because the x axis is *categorical* -- states are buckets,
-    not a scale -- and a line between two buckets implies an ordering the buckets do
-    not have.
-    """
-    labels = labels or [str(i) for i in range(len(forecast.probs))]
-    fig = go.Figure()
-    fig.add_trace(go.Bar(
-        x=labels, y=np.asarray(forecast.probs, dtype=float),
-        name="forecast",
-        marker_color="#1f77b4",
-        hovertemplate="%{x}<br>%{y:.2%}<extra>forecast</extra>",
-    ))
-    fig.add_trace(go.Bar(
-        x=labels, y=np.asarray(forecast.baseline, dtype=float),
-        name="baseline (stationary)",
-        marker_color="#9ca3af",
-        hovertemplate="%{x}<br>%{y:.2%}<extra>baseline</extra>",
-    ))
-    fig.update_layout(
-        barmode="group",
-        height=420,
-        margin=dict(l=8, r=8, t=44, b=8),
-        title=dict(
-            text="Where the chain puts the next {} bars, from state {}".format(
-                int(forecast.horizon), forecast.start_state),
-            font=dict(size=13),
-        ),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-        xaxis=dict(title_text="return state (from the training quantiles)"),
-        yaxis=dict(title_text="probability", tickformat=".0%"),
-    )
-    return fig
-
-
-def build_markov_matrix_figure(model: Any) -> go.Figure:
-    """The fitted transition matrix, annotated with its probabilities.
-
-    Annotated because the shape alone is not readable: a row that is nearly uniform
-    and a row that is nearly one-hot look similar at a glance, and the difference
-    between them is the whole question -- "does the chain have an opinion from this
-    state" -- so the numbers are printed on the cells rather than left to a colour
-    scale.
-    """
-    probs = np.asarray(model.probs, dtype=float)
-    labels = markov_state_labels(model.states, model.edges)
-    fig = go.Figure(go.Heatmap(
-        z=probs,
-        x=["to " + s for s in labels],
-        y=["from " + s for s in labels],
-        zmin=0.0, zmax=1.0,
-        colorscale="Blues",
-        texttemplate="%{z:.2f}",
-        textfont=dict(size=10),
-        hovertemplate="%{y}<br>%{x}<br>%{z:.2%}<extra></extra>",
-        colorbar=dict(tickformat=".0%"),
-    ))
-    fig.update_layout(
-        height=520,
-        margin=dict(l=8, r=8, t=44, b=8),
-        title=dict(
-            text="Transition probabilities · {} states · fitted on {:,} bars".format(
-                model.states, model.train_bars),
-            font=dict(size=13),
-        ),
-        xaxis=dict(tickangle=-30),
-    )
-    return fig
-
-
-def build_markov_walk_forward_figure(result: Dict[str, Any]) -> go.Figure:
-    """Per-step hits, the running hit rate, and **chance for this many states**.
-
-    The chance line is read off the run rather than written down, and it is
-    ``1 / states`` rather than a flat 50%: an eight-state prediction guesses right an
-    eighth of the time, so a 50% reference would make a useless chain look like a
-    losing coin flip -- the wrong verdict, in the direction that flatters the matcher.
-    """
-    rows = result.get("rows") or []
-    steps = list(range(len(rows)))
-    fig = go.Figure()
-
-    if not steps:
-        fig.update_layout(
-            height=320,
-            annotations=[dict(
-                text=result.get("note") or "no steps were scored",
-                showarrow=False, xref="paper", yref="paper", x=0.5, y=0.5,
-            )],
-            xaxis=dict(visible=False), yaxis=dict(visible=False),
-        )
-        return fig
-
-    hits = [1.0 if row["hit"] else 0.0 for row in rows]
-    running = np.cumsum(hits) / np.arange(1, len(hits) + 1)
-
-    fig.add_trace(go.Bar(
-        x=steps, y=hits, name="hit",
-        marker_color="#d1d5db",
-        hovertemplate="step %{x}<br>%{y:.0f}<extra>hit</extra>",
-    ))
-    fig.add_trace(go.Scatter(
-        x=steps, y=running, mode="lines+markers",
-        name="running hit rate",
-        line=dict(color="#1f77b4", width=2),
-        hovertemplate="step %{x}<br>%{y:.2%}<extra>running</extra>",
-    ))
-    chance = result.get("chance")
-    if chance is not None and np.isfinite(chance):
-        fig.add_hline(
-            y=float(chance), line_dash="dash", line_color="#b91c1c",
-            annotation_text="chance (1 / {} states) = {:.1%}".format(
-                result.get("states", 0), float(chance)),
-            annotation_position="top left",
-        )
-    fig.update_layout(
-        height=380,
-        margin=dict(l=8, r=8, t=44, b=8),
-        title=dict(text="Walk-forward: does the chain beat guessing?", font=dict(size=13)),
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-        xaxis=dict(title_text="step"),
-        yaxis=dict(title_text="hit rate", tickformat=".0%", range=[-0.05, 1.05]),
-    )
-    return fig
-
-
-def _markov_states(returns: np.ndarray, edges: np.ndarray) -> np.ndarray:
-    """Discretise ``returns`` under ``edges`` -- the engine's rule, one call site.
-
-    A named wrapper rather than a call to the engine directly, because the suite
-    ``exec``s these helpers in isolation: a bare ``markov_states`` would be a
-    ``NameError`` there, and the import is aliased at the top of the file so the
-    extracted namespace can supply it like any other name.  The *rule* is not
-    restated -- :func:`timeseries.markov.markov_states` is the one definition of which
-    side of an edge a return falls on.
-    """
-    return _engine_markov_states(returns, edges)
-
-
-def build_markov_strip_figure(returns: np.ndarray, edges: np.ndarray,
-                              model: Any, symbol: str) -> go.Figure:
-    """The trailing returns, coloured by the state the fitted chain assigns them.
-
-    The one chart that ties the abstract matrices back to the tape: a reader can see
-    which bars the chain calls "the top eighth" and check that the buckets mean
-    something.  Bars are coloured by state rather than drawn as a line, because the
-    state is the *category* the chain reasons over and a line would hide it.
-    """
-    r = np.asarray(returns, dtype=float)
-    n = r.size
-    hist = max(1, min(int(MARKOV_HISTORY_BARS), n))
-    start = n - hist
-    window = r[start:n]
-    state = _markov_states(window, np.asarray(edges, dtype=float))
-
-    finite = np.isfinite(window)
-    colours = ["#d1d5db"] * hist
-    for i, s in enumerate(state):
-        if 0 <= int(s) < model.states and finite[i]:
-            colours[i] = MARKOV_STATE_RAMP[int(s)]
-
-    fig = go.Figure(go.Bar(
-        x=list(range(start, n)),
-        y=np.where(finite, window, 0.0),
-        marker_color=colours,
-        name="return",
-        hovertemplate="bar %{x}<br>%{y:.3%}<extra></extra>",
-    ))
-    fig.update_layout(
-        height=320,
-        margin=dict(l=8, r=8, t=44, b=8),
-        title=dict(
-            text="{} · the last {:,} returns, coloured by fitted state".format(
-                symbol, hist),
-            font=dict(size=13),
-        ),
-        xaxis=dict(title_text="bar"),
-        yaxis=dict(title_text="log return", tickformat=".2%"),
-        showlegend=False,
-    )
-    return fig
 
 
 def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
@@ -8780,238 +9133,323 @@ def render_markov_tab(pipe: Pipeline, symbol: str) -> None:
 
 
 # =============================================================================== #
-# Tab: Pattern WF -- the Backtest experiment with the cost model removed
+# Tab: Pattern -- the most-repeated short shapes, and what followed them
 # =============================================================================== #
-#: Session-state key holding the last completed Pattern WF run.
-PATTERN_WF_RUN_KEY = "pattern_wf_run"
+#: Session-state key holding the last completed Pattern run.
+PATTERN_RUN_KEY = "pattern_run"
 
 #: Session-state key holding the signature that run was computed against.
-PATTERN_WF_SIGNATURE_KEY = "pattern_wf_signature"
+PATTERN_SIGNATURE_KEY = "pattern_signature"
 
 
-def build_pattern_walk_forward_figure(result: Dict[str, Any]) -> go.Figure:
-    """Per-step hits, the running hit rate, and a flat 50% chance line.
+def build_pattern_figure(pattern, *, pattern_length: int,
+                         horizon: int) -> go.Figure:
+    """One chart, two panels: the pattern on top, what followed it below.
 
-    The chance line is a flat 50% because a sign has two values.  The Markov
-    tab's chance line is ``1 / states`` for an eight-way prediction; copying
-    that here would draw 12.5% under a two-way prediction and make a useless
-    matcher look like it was beating chance.
+    Top panel -- the representative's own ``pattern_length`` bars, rebased to
+    0% at its final bar: the shape that was matched, drawn at its true size.
+
+    Bottom panel -- every verified recurrence's next ``horizon`` bars,
+    rebased to 0% at that recurrence's own final bar (offset 0 is that bar
+    itself), with the median and interquartile band over exactly the traces
+    drawn.  When recurrences went different ways the median hugs 0% -- that
+    means they disagreed, not that nothing moved; read the fan.
+
+    Both panels share one fixed symmetric y-axis computed from all drawn
+    data, so the pattern's swing and the continuations' fan are read at the
+    same scale and neither is compressed into apparent flatness by the other.
     """
-    rows = result.get("rows") or []
-    steps = list(range(len(rows)))
-    fig = go.Figure()
+    fig = make_subplots(
+        rows=2, cols=1, shared_xaxes=False, shared_yaxes=True,
+        vertical_spacing=0.08,
+        subplot_titles=(
+            "The pattern ({} bars)".format(int(pattern_length)),
+            "What followed each recurrence (next {} bars)".format(int(horizon)),
+        ),
+    )
+    occurrences = list(getattr(pattern, "occurrences", None) or [])
+    shape = getattr(pattern, "shape", None)
 
-    if not steps:
+    if not occurrences or getattr(pattern, "median_continuation", None) is None:
         fig.update_layout(
             height=320,
             annotations=[dict(
-                text=result.get("note") or "no steps were scored",
+                text="no occurrence had a complete continuation to plot",
                 showarrow=False, xref="paper", yref="paper", x=0.5, y=0.5,
             )],
             xaxis=dict(visible=False), yaxis=dict(visible=False),
+            xaxis2=dict(visible=False), yaxis2=dict(visible=False),
         )
         return fig
 
-    hits = [1.0 if row.hit else 0.0 for row in rows]
-    running = np.cumsum(hits) / np.arange(1, len(hits) + 1)
+    # Top panel: the pattern itself.
+    if shape is not None and len(shape) == int(pattern_length):
+        fig.add_trace(go.Scatter(
+            x=list(range(int(pattern_length))),
+            y=[float(v) for v in np.asarray(shape, dtype=float)],
+            mode="lines+markers", name="pattern shape",
+            line=dict(color="#111827", width=3),
+            hovertemplate="pattern bar %{x}<br>%{y:.2f}%<extra>shape</extra>",
+        ), row=1, col=1)
 
-    fig.add_trace(go.Bar(
-        x=steps, y=hits, name="hit",
-        marker_color="#d1d5db",
-        hovertemplate="step %{x}<br>%{y:.0f}<extra>hit</extra>",
-    ))
+    # Bottom panel: what followed each recurrence.
+    offsets = list(range(int(horizon) + 1))
+    for occ in occurrences:
+        fig.add_trace(go.Scatter(
+            x=offsets, y=np.asarray(occ.continuation, dtype=float),
+            mode="lines", name="occurrence @ bar {:,}".format(int(occ.start)),
+            line=dict(color="#93c5fd", width=1),
+            hovertemplate="bar " + format(int(occ.start), ",")
+            + "<br>scale " + format(float(getattr(occ, "scale", 1.0)), ".2f")
+            + "x<br>offset %{x}<br>%{y:.2f}%<extra></extra>",
+            showlegend=False,
+        ), row=2, col=1)
+
+    median = np.asarray(pattern.median_continuation, dtype=float)
+    q25 = np.asarray(pattern.q25, dtype=float)
+    q75 = np.asarray(pattern.q75, dtype=float)
     fig.add_trace(go.Scatter(
-        x=steps, y=running, mode="lines+markers",
-        name="running hit rate",
+        x=offsets + offsets[::-1],
+        y=np.concatenate([q75, q25[::-1]]),
+        mode="lines", fill="toself", fillcolor="rgba(31,119,180,0.18)",
+        line=dict(width=0), hoverinfo="skip", showlegend=False,
+        name="middle half",
+    ), row=2, col=1)
+    fig.add_trace(go.Scatter(
+        x=offsets, y=median, mode="lines+markers",
+        name="median continuation (recurrences may cancel)",
         line=dict(color="#1f77b4", width=2),
-        hovertemplate="step %{x}<br>%{y:.2%}<extra>running</extra>",
-    ))
+        hovertemplate="offset %{x}<br>%{y:.2f}%<extra>median</extra>",
+    ), row=2, col=1)
     fig.add_hline(
-        y=0.5, line_dash="dash", line_color="#b91c1c",
-        annotation_text="chance = 50%",
+        y=0.0, line_dash="dash", line_color="#b91c1c",
+        annotation_text="no move = 0%",
         annotation_position="top left",
     )
+
+    # One shared symmetric axis from everything drawn (shape + continuations).
+    drawn = [np.asarray(o.continuation, dtype=float) for o in occurrences]
+    if shape is not None and len(shape) == int(pattern_length):
+        drawn.append(np.asarray(shape, dtype=float))
+    peak = max(float(np.max(np.abs(a))) for a in drawn) if drawn else 1.0
+    lim = max(peak * 1.1, 0.05)
     fig.update_layout(
-        height=380,
-        margin=dict(l=8, r=8, t=44, b=8),
-        title=dict(text="Pattern walk-forward: does the matcher beat guessing?", font=dict(size=13)),
+        height=560,
+        margin=dict(l=8, r=8, t=64, b=8),
+        title=dict(
+            text="Most-repeated pattern @ bar {:,} ({} bars, move {:+.2f}%): "
+                 "{} recurrences, next {} bars".format(
+                     int(pattern.representative), int(pattern_length),
+                     float(getattr(pattern, "move", 0.0)) * 100.0,
+                     len(occurrences), int(horizon)),
+            font=dict(size=13),
+        ),
         legend=dict(orientation="h", yanchor="bottom", y=1.02, x=0),
-        xaxis=dict(title_text="step"),
-        yaxis=dict(title_text="hit rate", tickformat=".0%", range=[-0.05, 1.05]),
+        xaxis=dict(title_text="bar within the pattern"),
+        xaxis2=dict(title_text="bars after the pattern"),
+        yaxis=dict(title_text="move from pattern end (%)", range=[-lim, lim]),
+        yaxis2=dict(title_text="move from pattern end (%)", range=[-lim, lim]),
     )
     return fig
 
 
-def render_pattern_walk_forward_tab(pipe: Pipeline, symbol: str, *,
-                                    amplitude_weight: float = M.DEFAULT_AMPLITUDE_WEIGHT) -> None:
-    """The **Pattern WF** tab: the Backtest experiment with the cost model removed.
+def render_pattern_tab(pipe: Pipeline, symbol: str, *,
+                       amplitude_weight: float = M.DEFAULT_AMPLITUDE_WEIGHT) -> None:
+    """The **Pattern** tab: the single most-repeated pattern, and what followed it.
 
-    Same matcher, same stride rule, same no-peeking contract as *Backtest* --
-    reported as a hit rate and a path rather than as lift, a bootstrap interval
-    and a permutation p-value.  Every step re-searches the library, so the run
-    is button-gated behind a signature: nothing runs until the button is
-    pressed, and changing any control invalidates the previous result.
+    One ticker (the page pipeline -- no second ticker box), one chart.  A
+    matrix profile at the pattern length ranks every window by its closest
+    analogue; the best candidate is verified with the full multi-channel
+    matcher, and the bars after each verified recurrence are plotted rebased
+    to the recurrence's own final close under the pattern itself.  Descriptive,
+    not predictive: this tab reports what happened after the shape in this
+    archive, and says so.
 
     **The amplitude term must be the caller's, not the library default.**
     ``find_matches`` falls back to summing ``return_z`` -- a rolling z-score --
     when no amplitude series is passed, which inverts the penalty.  The tab
     takes the weight from the same config every other tab uses, and the engine
     passes the pipeline's own log returns as the series.
+
+    **Scale matching.**  Z-normalised shape distance cannot tell a flat wiggle
+    from a violent swing, so an ungated search returns no-move windows.
+    *Shape (any size)* verifies with the amplitude term off -- the same shape
+    scaled in or out counts, with its scale factor reported -- while
+    *Amplitude (same size)* keeps the caller's weight.  *Min move* excludes
+    flat tape outright in either mode.
+
+    Button-gated behind a signature, like the walk-forwards it replaces:
+    nothing runs until the button is pressed, and changing any control
+    invalidates the previous result.
     """
-    st.subheader("Pattern walk-forward")
+    st.subheader("Most-repeated pattern")
     hint(
-        "The Backtest tab's experiment with the cost model removed: same matcher, "
-        "same stride, same no-peeking contract -- reported as a hit rate and a "
-        "path rather than as lift, a bootstrap interval and a permutation p-value."
+        "This ticker's single most-repeated {}-bar pattern (top panel), and the "
+        "{} bars after every recurrence of it (bottom panel). Descriptive, not "
+        "predictive -- whether a shape predicts anything is the Backtest tab's "
+        "question.".format(DEFAULT_PATTERN_LENGTH, DEFAULT_PATTERN_HORIZON)
     )
-    guide("Pattern WF")
+    guide("Pattern")
 
     if pipe is None or not pipe.ready:
-        st.info("Pattern walk-forward is unavailable until the pipeline is ready.")
+        st.info("Repeated-pattern search is unavailable until the pipeline is ready.")
         return
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2 = st.columns(2)
     with c1:
-        k = st.slider(
-            "Matches per step (k)", min_value=5, max_value=40, value=10, step=5,
-            help="How many historical analogues each step averages. Fewer matches "
-                 "means a noisier prediction; a step that finds too few is "
-                 "skipped rather than scored as a miss.",
+        pattern_length = st.slider(
+            "Pattern length (bars)", min_value=5, max_value=30,
+            value=DEFAULT_PATTERN_LENGTH, step=1,
+            help="How many bars make up the shape being searched for. 10 bars "
+                 "recurs often enough to find, and is long enough to be a shape "
+                 "rather than one bar's direction.",
         )
     with c2:
         horizon = st.slider(
-            "Horizon (bars)", min_value=5, max_value=60, value=5, step=5,
-            help="How many bars ahead each step predicts. Steps are spaced by "
-                 "max(horizon, window length / 2) bars, so consecutive "
-                 "predictions share no bar.",
+            "Continuation (bars)", min_value=10, max_value=120,
+            value=DEFAULT_PATTERN_HORIZON, step=5,
+            help="How many bars after each recurrence to plot, rebased to 0% at "
+                 "the pattern's final bar. Occurrences whose continuation would "
+                 "cross an overnight closure are censored, not plotted.",
         )
-    with c3:
-        warmup = st.number_input(
-            "Warm-up bars", min_value=200, max_value=5000, value=1500, step=100,
-            help="How much history each step is allowed to see before it may "
-                 "predict. Must leave at least one window plus one horizon "
-                 "after it.",
-        )
+
+    c4, c5 = st.columns(2)
     with c4:
-        max_steps = st.number_input(
-            "Max steps", min_value=5, max_value=200, value=40, step=5,
-            help="Number of predictions to make. Each step re-searches the "
-                 "library, so this controls runtime more than anything else.",
+        # Explicit versioned keys: an unkeyed widget's identity hashes its
+        # arguments, so changing the default index/value above would leave a
+        # returning session's stored choice silently overriding the new
+        # default -- the stale-widget failure that kept flat results on
+        # screen after the defaults were strengthened.  Bump the suffix
+        # whenever the intended default changes.
+        scale_label = st.selectbox(
+            "Scale matching",
+            ["Shape (any size)", "Amplitude (same size)"],
+            index=0, key="pattern_scale_v2",
+            help="Shape: the same outline counts at any size -- scaled in or "
+                 "out -- and each recurrence's scale factor is reported. "
+                 "Amplitude: recurrences must have moved about as far as the "
+                 "pattern, using the sidebar amplitude weight. Shape matching "
+                 "is what finds a quiet drift and a violent swing with the "
+                 "same outline.",
         )
+        scale_mode = "shape" if scale_label.startswith("Shape") else "amplitude"
+    with c5:
+        min_move_pct = st.slider(
+            "Min move (% of typical range)", min_value=0, max_value=300,
+            value=int(round(DEFAULT_MIN_MOVE_SHARE * 100)), step=5,
+            key="pattern_min_move_v2",
+            help="Windows whose high-low range is below this share of the "
+                 "typical (median) range are flat tape and never enter the "
+                 "search -- without this gate the ranking returns no-move "
+                 "windows, because flat wiggles are the easiest shapes to "
+                 "repeat. 0% disables the gate.",
+        )
+        min_move_share = float(min_move_pct) / 100.0
 
     hint_html(
-        "At each step the matcher sees bars `[0, i)` <b>only</b> -- it cannot peek "
-        "at the outcome it is about to be scored against. It predicts the "
-        "direction of the return over `[i, i + horizon)`, is scored against what "
-        "actually happened, then the next step starts far enough ahead that no "
-        "two predictions share a bar."
+        "Every {}-bar window is scored against its closest analogue; the "
+        "closest few are then verified with the full matcher. Each verified "
+        "recurrence contributes its next {} bars, rebased to <b>0%</b> at the "
+        "pattern's final bar -- offset 0 is that bar itself. "
+        "<b>Scale matching:</b> {} -- windows below {}% of the typical range "
+        "are excluded as flat tape.".format(
+            int(pattern_length), int(horizon),
+            "shape at any size" if scale_mode == "shape" else "same-size amplitude",
+            int(min_move_pct))
     )
 
-    signature = (symbol, pipe.length, int(k), int(horizon), int(warmup),
-                 int(max_steps), float(amplitude_weight))
+    signature = (symbol, int(pattern_length), int(horizon),
+                 float(amplitude_weight), scale_mode, float(min_move_share))
     if st.button(
-        "Run pattern walk-forward", type="primary", width='stretch',
-        help="Execute the walk-forward simulation. Every step re-searches the "
-             "library, so this is far slower than a single match.",
+        "Find repeated patterns", type="primary", width='stretch',
+        help="Score every pattern-length window, verify the best candidates "
+             "with the full matcher, and collect what followed each recurrence.",
     ):
-        st.session_state[state_key(PATTERN_WF_SIGNATURE_KEY)] = signature
-        st.session_state[state_key(PATTERN_WF_RUN_KEY)] = None
+        st.session_state[state_key(PATTERN_SIGNATURE_KEY)] = signature
+        st.session_state[state_key(PATTERN_RUN_KEY)] = None
 
-    if st.session_state.get(state_key(PATTERN_WF_SIGNATURE_KEY)) != signature:
-        st.info("Press **Run pattern walk-forward** to execute. It re-searches the "
-                "library at every step, so it is far slower than a single match.")
+    if st.session_state.get(state_key(PATTERN_SIGNATURE_KEY)) != signature:
+        st.info("Press **Find repeated patterns** to search. It scores every "
+                "{}-bar window in the archive, so it is slower than a single "
+                "match.".format(int(pattern_length)))
         hint(
-            "Nothing runs until you press the button -- a walk-forward over many "
-            "steps can take a while, and silently re-running it on every slider "
-            "nudge would make the app unusable. Changing any parameter above "
-            "invalidates the previous result and returns you to this prompt."
+            "Nothing runs until you press the button. Changing any parameter "
+            "above invalidates the previous result and returns you to this prompt."
         )
         return
 
-    result = st.session_state.get(state_key(PATTERN_WF_RUN_KEY))
+    result = st.session_state.get(state_key(PATTERN_RUN_KEY))
     if result is None:
-        with st.spinner("Running pattern walk-forward…"):
-            result = pattern_walk_forward(
-                pipe, k=int(k), horizon=int(horizon), warmup=int(warmup),
-                max_steps=int(max_steps), amplitude_weight=float(amplitude_weight),
+        with st.spinner("Finding repeated patterns…"):
+            result = find_repeated_patterns(
+                pipe, pattern_length=int(pattern_length),
+                horizon=int(horizon), n_patterns=1,
+                amplitude_weight=float(amplitude_weight),
+                scale_mode=scale_mode, min_move_share=float(min_move_share),
             )
-        st.session_state[state_key(PATTERN_WF_RUN_KEY)] = result
+        st.session_state[state_key(PATTERN_RUN_KEY)] = result
 
-    if not result.get("steps"):
-        st.warning(result.get("note") or "No step could be scored on this archive.")
+    patterns = list(result.get("patterns") or [])
+    if not patterns:
+        st.warning(result.get("note") or "No repeated pattern could be verified on this archive.")
         hint_html(
-            "<b>What to try:</b> lower <i>Warm-up bars</i> so the walk-forward has "
-            "bars left to score, or raise <i>Matches per step (k)</i>."
+            "<b>What to try:</b> a shorter <i>Pattern length</i> recurs more "
+            "often, a lower <i>Min move</i> admits quieter windows, or "
+            "<i>Shape (any size)</i> matching accepts recurrences at other "
+            "sizes."
         )
         return
 
+    # One ticker, one chart: the single most-repeated pattern.  The engine
+    # was asked for n_patterns=1, so patterns[0] is the whole result.
+    pattern = patterns[0]
+    scales = [float(getattr(o, "scale", 1.0)) for o in pattern.occurrences]
     w1, w2, w3, w4 = st.columns(4)
     w1.metric(
-        "hit rate", "{:.1%}".format(float(result["hit_rate"])),
-        help="Share of scored steps whose predicted sign matched the realised "
-             "sign. Steps with too few matches are skipped, not counted wrong.",
+        "pattern move", "{:+.2f}%".format(float(getattr(pattern, "move", 0.0)) * 100.0),
+        help="Net move over the representative {}-bar window itself -- the "
+             "dark trace in the top panel.".format(int(pattern_length)),
         border=True,
     )
     w2.metric(
-        "chance", "50.0%",
-        help="A sign has two values, so chance is a flat 50% -- not 1 / states. "
-             "That is the Markov tab's line, for an eight-way prediction.",
+        "recurrences", "{:,}".format(len(pattern.occurrences)),
+        help="Verified recurrences of this one pattern, each contributing its "
+             "next {} bars in the bottom panel. Occurrences whose continuation "
+             "crosses a session closure are censored and not counted.".format(
+                 int(horizon)),
         border=True,
     )
     w3.metric(
-        "steps", "{:,}".format(int(result["steps"])),
-        help="Scored predictions: consecutive steps share no bar.",
+        "scale range", "{:.2f}x–{:.2f}x".format(min(scales), max(scales)) if scales else "—",
+        help="Each recurrence's window range over the representative's "
+             "(1.00x = same size). Hover a trace to see its own factor.",
         border=True,
     )
     w4.metric(
-        "stride", "{:,} bars".format(int(result["stride"])),
-        help="Gap between consecutive steps: max(horizon, window length / 2).",
+        "median @ +{} bars".format(int(horizon)),
+        "{:+.2f}%".format(float(pattern.median_continuation[-1]))
+        if pattern.median_continuation is not None else "—",
+        help="Median continuation at the last plotted bar. Near zero usually "
+             "means recurrences disagreed and cancelled -- read the fan of "
+             "pale traces, not just this number.",
         border=True,
     )
 
     st.plotly_chart(
-        build_pattern_walk_forward_figure(result),
-        width='stretch', key="pattern_walk_forward", config=chart_config(),
+        build_pattern_figure(
+            pattern, pattern_length=int(pattern_length),
+            horizon=int(horizon)),
+        width='stretch', key="pattern_chart", config=chart_config(),
     )
-
-    hit_rate = float(result["hit_rate"])
-    if hit_rate <= 0.5:
-        st.error(
-            "**The matcher does no better than guessing.** {:.1%} against a chance "
-            "of 50.0% over {} steps. The shape being matched has found no usable "
-            "directional persistence in this archive.".format(
-                hit_rate, result["steps"])
-        )
-        hint_html(
-            "<b>Read this beside <i>Backtest</i>.</b> That tab attaches costs, lift "
-            "and a permutation p-value to the same experiment; if it also fails "
-            "to clear its baseline, the matcher has no edge here."
-        )
-    else:
-        st.success(
-            "**{:.1%} against a chance of 50.0%** over {} steps -- the matcher "
-            "beats guessing on this archive. That is a low bar: it says the "
-            "predicted sign was right more often than not, not that the edge "
-            "survives costs. Compare it with the <i>Backtest</i> tab before "
-            "reading either as an edge.".format(hit_rate, result["steps"])
-        )
-
-    rows = [{
-        "step": row.step,
-        "bar": row.index,
-        "predicted": "{:.4%}".format(float(row.predicted)) if np.isfinite(row.predicted) else "—",
-        "actual": "{:.4%}".format(float(row.actual)),
-        "matches": int(row.n_matches),
-        "hit": "yes" if row.hit else "no",
-    } for row in result["rows"]]
-    with st.expander("Every step", icon=HELP_ICON):
-        st.dataframe(pd.DataFrame(rows), width='stretch', hide_index=True)
-        hint_html(
-            "Each row is one out-of-sample prediction. <i>Bar</i> is the index the "
-            "step was scored from; the search behind it ended strictly before "
-            "that bar. A step with no prediction was skipped for too few "
-            "matches, not scored as a miss."
-        )
+    hint_html(
+        "Top panel: the pattern itself @ bar {:,} ({}). Bottom panel: the {} "
+        "bars after every recurrence, rebased to 0% at each recurrence's final "
+        "bar. If the pale traces fan out and cancel, the bold median hugs 0% "
+        "-- recurrences disagreed; that is not \"no move\".".format(
+            int(pattern.representative),
+            stamp_label(pipe.timestamp_at(int(pattern.representative))),
+            int(horizon))
+    )
 
 
 # =============================================================================== #
@@ -9293,9 +9731,13 @@ def resolve_ticker(scope: str = "price") -> Optional[ResolvedScope]:
         # so it must re-download rather than return the frame cached earlier this
         # session.  Without that, the newest -- and most interesting -- session would
         # stay frozen at whatever it looked like on the first click.
+        # ``write=True``: this is the sidebar Fetch path, the one place a
+        # single-ticker download is allowed to update the archive.  Every
+        # other caller fetches for display only and leaves the archive alone.
         with st.spinner("Downloading all available {} bars…".format(
                 resolve_timeframe(wanted_tf).label)):
-            result = fetch_ticker_cached(sym, refresh=True, timeframe=wanted_tf)
+            result = fetch_ticker_cached(sym, refresh=True, timeframe=wanted_tf,
+                                         write=True)
         if result.ok:
             # A new symbol or resolution means every earlier view state is about
             # different bars.  Clearing it is what stops the page reporting yesterday's
@@ -10041,7 +10483,11 @@ def main() -> None:
                                    symbol, exc_info=True)
                     bars = None
             if bars is None or bars.empty:
-                bars = fetch_ticker_cached(symbol, timeframe=tf.key).frame
+                # Display only: the archive is updated from the sidebar
+                # (Fetch / Sync archive now), never as a side effect of
+                # loading the page.
+                bars = fetch_ticker_cached(
+                    symbol, timeframe=tf.key, write=False).frame
             pipe = pipeline_from_frame(
                 "{}@{}".format(symbol, tf.key), bars, active_length(), timeframe=tf
             )
@@ -10161,8 +10607,8 @@ def main() -> None:
             # to form a window.  Rendering the real tab here would draw a uniform
             # matrix under an error, which reads as a fitted model.
             st.info("The Markov chain is disabled until the pipeline is ready.")
-        with tabs[TAB_ORDER.index("Pattern WF")]:
-            st.info("Pattern walk-forward is disabled until the pipeline is ready.")
+        with tabs[TAB_ORDER.index("Pattern")]:
+            st.info("Repeated-pattern search is disabled until the pipeline is ready.")
         with tabs[TAB_ORDER.index("Panel")]:
             # The panel reads its own archive, not this pipeline, so it stays usable
             # even when the fetched ticker is too thin to form a window.  Gating it on
@@ -10253,10 +10699,6 @@ def main() -> None:
     start_idx, stop_idx, length = resolve_query_window(
         price_brush, start_idx, end_idx, pipe.length, n
     )
-    query = pipe.query_span(start_idx, stop_idx,
-                            label=stamp_span(stamps.iloc[start_idx],
-                                             stamps.iloc[stop_idx - 1]))
-
     # ---------------- Did this pass just move the query? -------------------- #
     # A brush is an explicit gesture, so the Matches and Forecast tabs follow it
     # without a second click: the user already said which window they meant, and
@@ -10308,7 +10750,7 @@ def main() -> None:
     tab_quality = tab_by_name["Quality"]
     tab_backtest = tab_by_name["Backtest"]
     tab_markov = tab_by_name["Markov"]
-    tab_pattern_wf = tab_by_name["Pattern WF"]
+    tab_pattern = tab_by_name["Pattern"]
     tab_scan = tab_by_name["Scan"]
 
     with tab_price:
@@ -10611,17 +11053,16 @@ def main() -> None:
         # would be a comparison of nothing.
         render_markov_tab(pipe, symbol)
 
-    with tab_pattern_wf:
+    with tab_pattern:
         # Appended last, and rendered last, for the reason ``TAB_ORDER`` records: a
         # chart inserted before this point would renumber every chart after it and
         # silently drop the Forecast tab's live brush selection.
         #
-        # **The Price pipeline, not the Forecast one.**  This tab is the Backtest
-        # experiment on the instrument the page is titled with, which is the same
-        # archive *Backtest* above it reads -- the two are meant to be compared,
-        # and comparing a walk-forward on one ticker against a backtest on another
-        # would be a comparison of nothing.
-        render_pattern_walk_forward_tab(
+        # **The Price pipeline, not the Forecast one.**  This tab searches the
+        # instrument the page is titled with -- the same archive *Backtest* and
+        # *Markov* above it read -- so its patterns describe the tape on screen
+        # rather than a different ticker's.
+        render_pattern_tab(
             pipe, symbol, amplitude_weight=cfg["amplitude_weight"],
         )
 

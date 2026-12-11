@@ -1292,7 +1292,6 @@ class TestAppWiring:
         second scope to seed from -- the old forecast scope seeded on Price,
         and was removed with the scope itself.
         """
-        src = app_source()
         body = app_block(r"def resolve_ticker\(.*\n(?=\ndef )", "resolve_ticker")
         # The write is inside the "no ticker in force yet" guard, so the latch is
         # real.  Asserting the guard is the part that cannot be satisfied by a
@@ -1610,6 +1609,47 @@ class TestAppWiring:
         assert fetch_mod, "fetch_ticker_cached not found"
         assert "to_csv" not in fetch_mod.group(0)
         assert "to_parquet" not in fetch_mod.group(0)
+
+    def test_only_the_sidebar_fetch_writes_the_archive(self):
+        """Updating the archive is possible only from the sidebar.
+
+        ``fetch_ticker_cached`` defaults to ``write=False``, so a caller that
+        merely wants bars to chart cannot grow the archive as a side effect
+        of reading it.  The single ``write=True`` call site is the sidebar
+        Fetch path in ``resolve_ticker``; the Live poll and the page-load
+        fallback fetch for display only.  The bulk cohort update likewise
+        lives only in the sidebar sync (``render_archive_sync``) -- no tab
+        body may reach ``run_sync``.
+        """
+        src = app_source()
+        fetch_mod = re.search(r"def fetch_ticker_cached\(.*?\n(?=\ndef )", src, re.S)
+        assert fetch_mod, "fetch_ticker_cached not found"
+        assert "write: bool = False" in fetch_mod.group(0), (
+            "fetch_ticker_cached must default to write=False; a writing "
+            "default lets any tab update the archive by fetching"
+        )
+        writers = re.findall(r"fetch_ticker_cached\([^)]*write=True", src, re.S)
+        assert len(writers) == 1, (
+            "exactly one call site may write the archive (the sidebar "
+            "Fetch in resolve_ticker); found %d" % len(writers)
+        )
+        resolve = re.search(r"def resolve_ticker\(.*?\n(?=\ndef )", src, re.S)
+        assert resolve and "write=True" in resolve.group(0), (
+            "the sidebar Fetch path must be the writer"
+        )
+        live = re.search(r"def render_live_tab\(.*?\n(?=\ndef )", src, re.S)
+        assert live and "write=True" not in live.group(0), (
+            "the Live poll must fetch for display only, never write"
+        )
+        sync_sites = re.findall(r"SYNC\.run_sync\(", src)
+        assert len(sync_sites) == 1, (
+            "the downloader must be reachable only from the sidebar sync; "
+            "found %d run_sync call sites" % len(sync_sites)
+        )
+        sync_fn = re.search(r"def render_archive_sync\(.*?\n(?=\ndef )", src, re.S)
+        assert sync_fn and "SYNC.run_sync(" in sync_fn.group(0), (
+            "the one run_sync call site must be the sidebar sync"
+        )
 
     def test_no_history_span_control_is_offered(self):
         """There is nothing to choose: 1-minute history stops at ~30 days, so asking

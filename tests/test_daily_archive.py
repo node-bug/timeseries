@@ -24,6 +24,8 @@ from timeseries.store import (
     PanelStore,
     _iter_partition_files,
     expected_bar_count,
+    manifest_path,
+    read_manifest,
     fingerprint,
     fingerprint_per_session,
     verify_manifest,
@@ -183,6 +185,13 @@ class TestFingerprintIsStable:
                for r in manifest.itertuples()}
         checked = mismatch = 0
         for ticker, _day, path in list(_iter_partition_files(root))[:8]:
+            # Only the flat (daily) file is compared: a ticker holding both
+            # layouts also has intraday partitions for the same sessions, and
+            # the manifest's one row per (ticker, session) describes the daily
+            # bar -- comparing the 390-bar partition against it would report
+            # the collision, not a fingerprint drift.
+            if _day is not None:
+                continue
             frame = pd.read_parquet(path)
             for day, grp in frame.groupby("session"):
                 expected = lut.get((ticker, str(day)))
@@ -411,7 +420,7 @@ class TestTheManifestIsNeverTruncatedMidWrite:
     def test_a_reader_never_observes_a_short_manifest(self, store):
         """Sample the file *while* it is being rewritten, from another process's view."""
         store.write("AAA", daily_frame(n=40, close=1.5), timeframe=DAILY.key)
-        good = os.path.getsize(os.path.join(store.root, "manifest.csv"))
+        good = os.path.getsize(manifest_path(store.root))
         assert good > 0
 
         # Grow it enough that the write is not instantaneous, then poll the size
@@ -423,7 +432,7 @@ class TestTheManifestIsNeverTruncatedMidWrite:
                          "observed_fingerprint": "a" * 32, "n_revisions": 0,
                          "first_bar": "2026-01-01T13:30:00Z",
                          "last_bar": "2026-01-01T13:30:00Z"})
-        path = os.path.join(store.root, "manifest.csv")
+        path = manifest_path(store.root)
 
         observed = []
         original = store._write_manifest_atomic
@@ -435,13 +444,13 @@ class TestTheManifestIsNeverTruncatedMidWrite:
         store._write_manifest_atomic = watching
         store._write_manifest(rows)
         assert observed, "the atomic writer was not used"
-        assert min(observed) > 0, "manifest.csv was observed empty mid-write"
+        assert min(observed) > 0, "the manifest was observed empty mid-write"
 
     def test_the_temp_file_never_survives_a_failed_write(self, store):
         """A crash mid-write must not leave something a reader could mistake for
         the manifest."""
         store.write("AAA", daily_frame(n=3, close=1.5), timeframe=DAILY.key)
-        path = os.path.join(store.root, "manifest.csv")
+        path = manifest_path(store.root)
         before = os.path.getsize(path)
 
         boom = RuntimeError("simulated crash between write and replace")
@@ -464,7 +473,7 @@ class TestTheManifestIsNeverTruncatedMidWrite:
         assert os.path.getsize(path) == before, (
             "a failed write modified the manifest; the old file must survive intact"
         )
-        leftovers = [f for f in os.listdir(store.root) if f.startswith("manifest.csv.tmp")]
+        leftovers = [f for f in os.listdir(store.root) if f.startswith("manifest.parquet.tmp")]
         assert not leftovers, "a temp manifest was left behind: %r" % leftovers
 
     def test_the_live_manifest_is_never_truncated_mid_write(self, store, monkeypatch):
@@ -486,20 +495,20 @@ class TestTheManifestIsNeverTruncatedMidWrite:
             "fingerprint": "c" * 32, "observed_fingerprint": "c" * 32,
             "n_revisions": 0, "first_bar": "2026-09-04T13:30:00Z",
             "last_bar": "2026-09-04T13:30:00Z"}])
-        live = os.path.join(store.root, "manifest.csv")
+        live = manifest_path(store.root)
 
         written, replaced = [], []
-        real_csv, real_replace = pd.DataFrame.to_csv, os.replace
+        real_pq, real_replace = pd.DataFrame.to_parquet, os.replace
 
-        def spy_csv(self, path, *a, **kw):
+        def spy_pq(self, path, *a, **kw):
             written.append(str(path))
-            return real_csv(self, path, *a, **kw)
+            return real_pq(self, path, *a, **kw)
 
         def spy_replace(src, dst):
             replaced.append((str(src), str(dst)))
             return real_replace(src, dst)
 
-        monkeypatch.setattr(pd.DataFrame, "to_csv", spy_csv)
+        monkeypatch.setattr(pd.DataFrame, "to_parquet", spy_pq)
         monkeypatch.setattr(os, "replace", spy_replace)
         store._write_manifest_atomic(frame)
 
@@ -607,7 +616,7 @@ class TestTheManifestIsWrittenOncePerBatchNotOncePerTicker:
             store2.write("AAA", daily_frame(n=5, close=1.5), timeframe=DAILY.key)
         store2._manifest = None
         store2._manifest_read = False
-        manifest = pd.read_csv(os.path.join(store.root, "manifest.csv"))
+        manifest = read_manifest(store.root)
         row = manifest.loc[(manifest["ticker"] == "AAA")
                            & (manifest["session"] == "2026-09-03")]
         assert len(row) == 1, "the deferred write did not reach the manifest"
@@ -802,7 +811,7 @@ class TestTheManifestIsReadLazily:
         reopened = PanelStore(store.root)
         reopened.write("CCC", daily_frame(n=2, close=1.5), timeframe=DAILY.key)
 
-        stored = pd.read_csv(os.path.join(store.root, "manifest.csv"))
+        stored = read_manifest(store.root)
         assert set(stored["ticker"]) == {"AAA", "BBB", "CCC"}, (
             "writing one ticker dropped the others from the manifest; a store that "
             "merges against an unread manifest replaces the index instead"
@@ -840,9 +849,18 @@ class TestTheManifestIsReadLazily:
         assert reopened.existing_fingerprint("AAA", "2026-09-03") is not None
         assert reopened.revision_count("AAA", "2026-09-03") == 0
         assert reopened.existing_fingerprint("AAA", "2026-09-04") is not None
-        reopened.write("BBB", daily_frame(n=2, close=1.5), timeframe=DAILY.key)
+        # Lookups read once and reuse the cache.
         assert len(calls) == 1, (
-            "the manifest was read %d times; it must be read once per store" % len(calls)
+            "the manifest was read %d times for lookups; it must be read once "
+            "per store" % len(calls)
+        )
+        reopened.write("BBB", daily_frame(n=2, close=1.5), timeframe=DAILY.key)
+        # The flush re-reads under the lock: another writer may have flushed
+        # since this store cached its copy, and merging against the stale
+        # cache would drop their rows.  One extra read per flush is the
+        # price of not losing concurrent writers' rows.
+        assert len(calls) == 2, (
+            "the flush did not re-read under the lock (%d reads)" % len(calls)
         )
 
 
@@ -1094,7 +1112,7 @@ class TestScriptRejections:
         store = PanelStore(root)
         store.write("AAPL", daily_frame(n=3), timeframe=DAILY.key)
         # Drop the index entirely, as a deleted file would.
-        os.remove(os.path.join(root, "manifest.csv"))
+        os.remove(manifest_path(root))
         assert not verify_manifest(root)["consistent"]
 
         assert DD.main(["--root", root, "--rebuild-manifest"]) == 0
@@ -1209,3 +1227,354 @@ class TestLiveDailyArchive:
         assert 0 < warmup <= 60, "%d warm-up bars is not a warm-up" % warmup
         assert pipe.ready, "the archived daily bars do not form a usable pipeline"
         assert pipe.n_bars > 5_000, "only %d usable daily bars" % pipe.n_bars
+
+# --------------------------------------------------------------------------- #
+# A ticker holding BOTH layouts: the walker must not hide either half
+# --------------------------------------------------------------------------- #
+class TestMixedLayoutTicker:
+    """A flat ``bars.parquet`` beside ``date=`` partitions is real, and was invisible.
+
+    Measured on the live archives: ``sp500_panel/ticker=AAPL`` holds a flat file
+    (165 bars, one session) beside 58 ``date=`` partitions (~21k bars), and 246
+    tickers in ``sp500_daily`` hold the reverse.  ``_iter_partition_files`` used
+    to ``continue`` past the ``date=`` directories once a flat file existed, so
+    every reader -- ``load``, ``sessions``, ``verify_manifest``,
+    ``rebuild_manifest`` -- agreed to ignore the nested half.  AAPL loaded as
+    165 rows / 1 session while 21,206 rows sat on disk, and the manifest check
+    reported the archive consistent.
+    """
+
+    @staticmethod
+    def _minute_frame(day: str, n: int = 5) -> pd.DataFrame:
+        ts = pd.date_range(f"{day} 13:30", periods=n, freq="min", tz="UTC")
+        return pd.DataFrame({
+            "timestamp": ts, "open": [1.0] * n, "high": [2.0] * n,
+            "low": [0.5] * n, "close": [1.5] * n,
+        })
+
+    def test_both_layouts_are_walked_and_read_once(self, store):
+        store.write("AAA", self._minute_frame("2026-09-03"), timeframe=INTRADAY.key)
+        store.write("AAA", self._minute_frame("2026-09-04"), timeframe=INTRADAY.key)
+        # A daily-resolution write for the same ticker lands the flat file.
+        store.write("AAA", daily_frame(n=2), timeframe=DAILY.key)
+
+        walked = list(_iter_partition_files(store.root))
+        assert any(day is None for _s, day, _p in walked), walked
+        assert {day for _s, day, _p in walked if day} == {"2026-09-03", "2026-09-04"}
+
+        loaded = store.load(tickers=["AAA"])
+        # 5 + 5 minute bars + 2 daily bars, minus the two instants both
+        # layouts hold (13:30 on each day is both a minute bar and the daily
+        # bar's stamp) -- de-duplicated to one copy each.
+        assert len(loaded) == 10, len(loaded)
+        # One string dtype for the session key, whichever layout wrote it.
+        assert str(loaded["session"].dtype) in ("object", "str"), loaded["session"].dtype
+        assert set(loaded["session"].unique()) == {
+            "2026-09-03", "2026-09-04"}
+        assert store.sessions("AAA") == ["2026-09-03", "2026-09-04"]
+
+    def test_an_overlapping_bar_is_read_once_not_twice(self, store):
+        """The flat file and its partition can hold the *same* bar (AAPL's
+        2026-10-02 did, byte for byte).  Reading both layouts must not double it."""
+        frame = self._minute_frame("2026-09-03")
+        store.write("AAA", frame, timeframe=INTRADAY.key)
+        store.write("AAA", frame, timeframe=DAILY.key)
+
+        loaded = store.load(tickers=["AAA"])
+        assert len(loaded) == len(frame), (
+            "the overlapping bar was read twice: %d rows for %d bars"
+            % (len(loaded), len(frame)))
+
+
+class TestDailyBatchFetch:
+    """The daily downloader fetches a batch in one ``yf.download`` call.
+
+    It used to loop ``fetch_ticker`` per symbol -- 503 sequential
+    ``Ticker.history`` requests for a full build.  The batched path must
+    return the same frame shape the store writes (lowercase ``timestamp`` +
+    OHLCV + ``ticker``) and must not let one symbol's empty frame discard
+    the rest of the batch.
+    """
+
+    @staticmethod
+    def _fake_yf(monkeypatch, frames):
+        import sys as _sys
+        import types
+
+        calls = []
+
+        def download(symbols, **kwargs):
+            calls.append((list(symbols), kwargs))
+            idx = pd.date_range("2026-09-03 13:30", periods=3, freq="D", tz="UTC")
+            cols = {}
+            for sym in symbols:
+                if sym not in frames:
+                    continue
+                base = frames[sym]
+                for field in ("Open", "High", "Low", "Close"):
+                    cols[(sym, field)] = base[field.lower()].to_numpy()
+            if not cols:
+                return pd.DataFrame()
+            out = pd.DataFrame(cols, index=idx)
+            out.columns = pd.MultiIndex.from_tuples(out.columns)
+            return out
+
+        fake = types.SimpleNamespace(download=download)
+        monkeypatch.setitem(_sys.modules, "yfinance", fake)
+        return calls
+
+    def test_one_call_per_batch_with_store_shaped_frames(self, monkeypatch):
+        frames = {
+            "AAA": pd.DataFrame({"open": [1.0] * 3, "high": [2.0] * 3,
+                                 "low": [0.5] * 3, "close": [1.5] * 3}),
+            "BBB": pd.DataFrame({"open": [3.0] * 3, "high": [4.0] * 3,
+                                 "low": [2.5] * 3, "close": [3.5] * 3}),
+        }
+        calls = self._fake_yf(monkeypatch, frames)
+        got = DD._download_batch(["AAA", "BBB", "CCC"],
+                                 date(2026, 9, 3), date(2026, 9, 5))
+        assert len(calls) == 1, "expected one batched download, got %r" % calls
+        assert set(got) == {"AAA", "BBB"}, got.keys()
+        for sym, frame in got.items():
+            assert list(frame.columns) == ["timestamp", "open", "high", "low",
+                                           "close", "ticker"], frame.columns
+            assert (frame["ticker"] == sym).all()
+            assert len(frame) == 3
+
+
+class TestWriteRejectsWrongResolutionFrames:
+    """``write`` routes layout by ``timeframe`` alone; a mismatched frame must
+    be refused rather than filed in the wrong layout.
+
+    This is how 1,472 intraday partitions landed in ``sp500_daily``: a
+    1-minute frame written with the default (intraday) timeframe into the
+    daily root.  Bars-per-session makes the mismatch unambiguous -- daily is
+    exactly 1, and a multi-session intraday frame is never 1 everywhere.
+    """
+
+    def test_minute_bars_are_refused_at_daily_resolution(self, store):
+        frame = TestMixedLayoutTicker._minute_frame("2026-09-03", n=5)
+        out = store.write("AAA", frame, timeframe=DAILY.key)
+        assert out.fatal, "minute bars were accepted into the daily layout"
+        assert not store.tickers(), "a refused write still created partitions"
+
+    def test_daily_bars_are_refused_at_intraday_resolution(self, store):
+        out = store.write("AAA", daily_frame(n=3), timeframe=INTRADAY.key)
+        assert out.fatal, "daily bars were accepted into the intraday layout"
+        assert not store.tickers(), "a refused write still created partitions"
+
+    def test_a_single_session_intraday_frame_still_writes(self, store):
+        """One bar into a fresh session is indistinguishable from daily; the
+        quality gate reports it short, but refusing it would lose today's
+        first print."""
+        frame = TestMixedLayoutTicker._minute_frame("2026-09-03", n=1)
+        out = store.write("AAA", frame, timeframe=INTRADAY.key)
+        assert not out.fatal, out.fatal
+        assert store.tickers() == ["AAA"]
+
+
+class TestPartitionWritesArePinned:
+    """Every partition is written with the same Parquet options.
+
+    Left to defaults, pandas/pyarrow drifted across versions and the live
+    archive accumulated seven distinct schemas for one layout (``ms`` vs
+    ``us`` timestamps, ``session`` as string vs timestamp, ``volume``
+    present in 179 of 500 sampled partitions).  A reader reconciling seven
+    schemas pays for a decision nobody made.
+    """
+
+    def test_timestamp_unit_and_volume_are_stable(self, store):
+        frame = daily_frame(n=3)
+        frame["volume"] = [100, 200, 300]
+        store.write("AAA", frame, timeframe=DAILY.key)
+        path = os.path.join(store.root, "ticker=AAA", "bars.parquet")
+        import pyarrow.parquet as pq
+
+        schema = pq.ParquetFile(path).schema_arrow
+        assert str(schema.field("timestamp").type) == "timestamp[ms, tz=UTC]"
+        assert "volume" in schema.names
+        assert pd.read_parquet(path)["volume"].tolist() == [100, 200, 300]
+
+    def test_a_volumeless_rewrite_keeps_stored_volume(self, store):
+        """``fetch_ticker`` drops volume; the minute downloader keeps it.  A
+        re-write through the app must not silently discard the column the
+        stored partition already carries."""
+        frame = TestMixedLayoutTicker._minute_frame("2026-09-03", n=5)
+        frame["volume"] = [10, 20, 30, 40, 50]
+        store.write("AAA", frame, timeframe=INTRADAY.key)
+        store.write("AAA", frame.drop(columns=["volume"]), timeframe=INTRADAY.key)
+        path = os.path.join(store.root, "ticker=AAA", "date=2026-09-03",
+                            "bars.parquet")
+        assert pd.read_parquet(path)["volume"].tolist() == [10, 20, 30, 40, 50]
+
+
+class TestConcurrentWritersKeepEachOthersRows:
+    """Two stores flushing the same archive must not lose each other's rows.
+
+    A flush is read-modify-write over the whole manifest.  Without the lock
+    (and the re-read under it), writer B merges against the index as it was
+    when B loaded it, and B's replace silently drops A's rows -- the bars
+    survive, the index loses them, and ``verify_manifest`` reports drift
+    that looks like corruption.
+    """
+
+    def test_interleaved_writers_merge(self, store):
+        other = PanelStore(store.root)
+        store.write("AAA", daily_frame(n=2), timeframe=DAILY.key)
+        other.write("BBB", daily_frame(n=2), timeframe=DAILY.key)
+        # ``store`` cached the manifest before BBB existed; its next flush
+        # must re-read under the lock rather than merge against the cache.
+        store.write("CCC", daily_frame(n=2), timeframe=DAILY.key)
+
+        manifest = read_manifest(store.root)
+        assert set(manifest["ticker"]) == {"AAA", "BBB", "CCC"}, manifest["ticker"]
+        assert verify_manifest(store.root)["consistent"]
+
+
+# --------------------------------------------------------------------------- #
+# Footer row counts and Arrow session reads: same answers, less decoding
+# --------------------------------------------------------------------------- #
+class TestFooterAndArrowReadsAgree:
+    """The fast paths must return the *same* answers as the slow ones.
+
+    ``_stored_rows`` reads the Parquet footer instead of decoding the file,
+    and ``_flat_sessions`` deduplicates the session column in Arrow instead
+    of iterating it in pandas.  Both are pure speedups only if the values
+    are identical -- a footer count that disagreed with the decoded length,
+    or a session set that dropped a day, would silently corrupt the
+    incremental skip rule and the manifest check that rely on them.
+    """
+
+    def test_the_footer_row_count_is_the_decoded_length(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=50), timeframe="1d")
+        path = store._partition_path("AAPL", "", timeframe="1d")
+        assert store._stored_rows(path) == len(pd.read_parquet(path)) == 50
+
+    def test_flat_sessions_match_the_pandas_read(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=50), timeframe="1d")
+        path = store._partition_path("AAPL", "", timeframe="1d")
+        from timeseries.store import _flat_sessions
+        expected = sorted(
+            str(v) for v in pd.read_parquet(path, columns=["session"])["session"].unique()
+        )
+        assert _flat_sessions(path) == expected
+
+    def test_session_map_and_sessions_agree_on_a_mixed_layout(self, tmp_path):
+        # One flat (daily) file beside nested (minute) partitions: both
+        # readers must see the union, whichever layout a session lives in.
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("MIX", daily_frame(n=10), timeframe="1d")
+        idx = pd.date_range("2026-09-14 13:30", periods=390, freq="1min", tz="UTC")
+        store.write("MIX", pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5,
+        }))
+        smap = store.session_map()
+        assert smap["MIX"] == store.sessions("MIX")
+        assert "2026-09-14" in smap["MIX"]
+        assert len(smap["MIX"]) == 11
+
+
+class TestNewestSessions:
+    """``newest_sessions`` is the cheap last entry of ``session_map``.
+
+    It exists so a caller can ask "is this archive current?" without paying
+    for every ticker's full session list.  The values must agree with
+    ``session_map`` on both layouts -- a flat file's ``pc.max`` and a
+    partitioned ticker's newest ``date=`` directory -- or the staleness gate
+    built on it would call a current archive stale (or the reverse).
+    """
+
+    def test_flat_file_newest_is_the_last_session(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=50), timeframe="1d")
+        expected = store.session_map()["AAPL"][-1]
+        assert store.newest_sessions() == {"AAPL": expected}
+
+    def test_partitioned_newest_is_the_last_date_dir(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        idx = pd.date_range("2026-09-14 13:30", periods=390, freq="1min", tz="UTC")
+        store.write("AAA", pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5,
+        }))
+        assert store.newest_sessions() == {"AAA": "2026-09-14"}
+
+    def test_mixed_layout_reports_the_later_of_the_two(self, tmp_path):
+        # A flat daily file beside minute partitions: the newest session is
+        # whichever layout reaches further, matching session_map's union.
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("MIX", daily_frame(n=10), timeframe="1d")
+        idx = pd.date_range("2026-09-14 13:30", periods=390, freq="1min", tz="UTC")
+        store.write("MIX", pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5,
+        }))
+        assert store.newest_sessions()["MIX"] == store.session_map()["MIX"][-1]
+
+    def test_an_unreadable_flat_file_is_omitted_not_fatal(self, tmp_path):
+        # A corrupt bars.parquet holds no known session: the ticker drops out
+        # of the map (and the corruption is logged) rather than raising --
+        # the same contract session_map has for the same file.
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=10), timeframe="1d")
+        path = store._partition_path("AAPL", "", timeframe="1d")
+        with open(path, "wb") as fh:
+            fh.write(b"not parquet")
+        assert store.newest_sessions() == {}
+
+
+class TestNewestBars:
+    """``newest_bars``: when each tape actually ends, per ticker.
+
+    The timestamp counterpart of ``newest_sessions``.  A session date cannot
+    distinguish a tape synced at the open from one synced at the close, and
+    intraday that distinction is the whole freshness question -- so these
+    assert the exact newest *timestamp* on both layouts, and that only the
+    newest partition is consulted.
+    """
+
+    def test_flat_file_newest_is_the_last_bar(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=50), timeframe="1d")
+        expected = pd.Timestamp("2026-09-03 13:30:00", tz="UTC") + pd.Timedelta(days=49)
+        assert store.newest_bars() == {"AAPL": expected}
+
+    def test_partitioned_newest_is_the_last_bar_of_the_newest_partition(self, tmp_path):
+        root = str(tmp_path)
+        store = PanelStore(root)
+        idx = pd.date_range("2026-09-14 13:30", periods=390, freq="1min", tz="UTC")
+        store.write("AAA", pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5,
+        }))
+        assert store.newest_bars() == {"AAA": idx[-1]}
+
+    def test_mixed_layout_reports_the_later_bar(self, tmp_path):
+        # A flat daily file beside minute partitions: the newest bar is
+        # whichever layout's newest partition ends later.
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("MIX", daily_frame(n=10), timeframe="1d")
+        idx = pd.date_range("2026-09-14 13:30", periods=390, freq="1min", tz="UTC")
+        store.write("MIX", pd.DataFrame({
+            "timestamp": idx, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5,
+        }))
+        assert store.newest_bars()["MIX"] == idx[-1]
+
+    def test_an_unreadable_newest_partition_is_omitted_not_fatal(self, tmp_path):
+        # A corrupt newest partition holds no known bar: the ticker drops
+        # out of the map (and the corruption is logged) rather than raising.
+        root = str(tmp_path)
+        store = PanelStore(root)
+        store.write("AAPL", daily_frame(n=10), timeframe="1d")
+        path = store._partition_path("AAPL", "", timeframe="1d")
+        with open(path, "wb") as fh:
+            fh.write(b"not parquet")
+        assert store.newest_bars() == {}

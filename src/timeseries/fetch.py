@@ -396,7 +396,7 @@ def _fetch_chunk(symbol: str, start: datetime, end: datetime,
     removes a duplicate claim rather than a unique piece of information.
     """
     try:
-        import yfinance as yf
+        import yfinance as yf  # noqa: PLC0415 - optional [app] extra, probed lazily
     except ImportError as exc:  # pragma: no cover - an installation failure
         raise RuntimeError(
             "Fetching a ticker needs yfinance. Install it with "

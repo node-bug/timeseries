@@ -828,6 +828,44 @@ class TestPanelAmplitude:
             "a ticker missing its move profile must still contribute its windows"
         )
 
+    def test_a_misaligned_move_profile_does_not_crash_the_search(self):
+        """A profile longer or shorter than its distance profile must not raise.
+
+        ``moves`` is a caller input.  A profile built from the raw bars
+        (longer than the feature-aligned frame by the warm-up drops) or from
+        a snapshot taken before the archive grew (shorter) used to reach the
+        pooled ``sqrt`` as a broadcast ``ValueError`` -- shapes
+        ``(10762911,)`` vs ``(10755291,)`` on the live archive -- and kill
+        the whole cross-sectional search.  The profile is reconciled to its
+        ticker's distance length instead: overhang truncated, shortfall
+        NaN-padded (pure shape for the uncovered windows).
+        """
+        panel, q = self._panel_and_query()
+        good = self._moves(panel)
+        expected = sum(len(panel[s][0]) - self.L + 1 for s in panel)
+
+        longer = {s: np.concatenate([v, np.full(37, np.nan)]) for s, v in good.items()}
+        res = find_panel_matches(
+            q, panel, home_ticker="T0", query_span=(100, 100 + self.L), k=15,
+            amplitude_weight=DEFAULT_AMPLITUDE_WEIGHT, moves=longer, q_move=0.0,
+        )
+        assert res.n_candidates == expected, (
+            "an over-long move profile must be truncated to its distance "
+            "profile, not broadcast against the pooled distances"
+        )
+        assert res.matches, "the search must still return matches"
+
+        shorter = {s: v[:-50] for s, v in good.items()}
+        res = find_panel_matches(
+            q, panel, home_ticker="T0", query_span=(100, 100 + self.L), k=15,
+            amplitude_weight=DEFAULT_AMPLITUDE_WEIGHT, moves=shorter, q_move=0.0,
+        )
+        assert res.n_candidates == expected, (
+            "a short move profile must be NaN-padded to its distance "
+            "profile, not broadcast against the pooled distances"
+        )
+        assert res.matches, "the search must still return matches"
+
     def test_empty_panel_returns_no_matches(self):
         res = find_panel_matches(np.zeros((60, 2)), {}, home_ticker="T0")
         assert res.n_matches == 0

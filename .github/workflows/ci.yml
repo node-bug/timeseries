@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+# The offline suite takes ~5 minutes locally (1065 tests, several of which
+# build real pipelines and render real charts).  Cache the uv environment so
+# dependency resolution + wheel downloads do not dominate every run, and give
+# the job a timeout comfortably above the local runtime so a hang fails fast
+# instead of burning the default 6 hours.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: uv sync --extra dev --extra app --frozen
+
+      - name: Lint (Ruff)
+        run: uv run ruff check app.py src scripts tests
+
+      - name: Test (offline suite)
+        # Network tests stay deselected (pyproject addopts: -m 'not network'),
+        # so this job needs no secrets and no live market data.
+        run: uv run pytest -q
