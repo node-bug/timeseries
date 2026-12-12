@@ -18,9 +18,8 @@ dependencies = [
     # twins) landed there; the deprecated ``dayofweek`` spelling is removed in pandas 4.
     "pandas>=2.2.0",
     # pyarrow is a direct dependency, not a transitive one: ``store.py`` reads and
-    # writes every archive partition through ``read_parquet``/``to_parquet``,
-    # ``sync.py`` imports ``pyarrow.parquet`` to probe partitions, and
-    # ``scripts/repair_parquet.py`` imports it at top level.  It previously arrived
+    # writes every archive partition through ``read_parquet``/``to_parquet`` and
+    # ``sync.py`` imports ``pyarrow.parquet`` to probe partitions.  It previously arrived
     # only because Streamlit requires it, so a core-only install
     # (``pip install -e ".[dev]"``) failed on the first Parquet read.
     # 14.0.0 is the floor because pandas' pyarrow engine and the Parquet
@@ -34,6 +33,13 @@ dev = ["pytest>=7.0", "ruff>=0.14.0"]
 # Data download and the Streamlit dashboard are not needed to run the package or its
 # tests, so they stay out of the core dependency set.
 app = [
+    # LightGBM powers the LightGBM tab's walk-forward direction
+    # classifier (timeseries.lightgbm_model).  It stays in the app extra, not
+    # core: the package must import and test without it, and the classifier
+    # degrades to a stated "not installed" verdict rather than a fallback
+    # model under the same name.  On macOS the wheel needs libomp
+    # (`brew install libomp`); without it the import fails and the tab says so.
+    "lightgbm>=4.0",
     "yfinance>=0.2.36",
     # 1.56.0 is the floor because the Price tab's pannable chart renders through
     # `st.iframe`, which routes an HTML document into the iframe's `srcdoc`.
@@ -54,8 +60,8 @@ where = ["src"]
 # (line-too-long) is deliberately excluded because the repo's long lines are
 # prose-bearing docstrings and test literals, and reformatting them is churn
 # with no signal.  ``app.py``/``src/``/download scripts are clean under it;
-# tests and ``scripts/repair_parquet.py`` carry documented per-file ignores
-# for the patterns that are their job (see below).
+# tests carry documented per-file ignores for the patterns that are their job
+# (see below).
 [tool.ruff]
 target-version = "py310"
 line-length = 88
@@ -70,11 +76,6 @@ ignore = ["E501"]
 # helpers under test are private by design), and blind-except assertions need
 # the exception object.  Each site that matters still carries its own noqa.
 "tests/**" = ["PLC0415", "SLF001", "BLE001"]
-# The repair script is a byte-level search tool: every ``except Exception``
-# is a candidate-insertion trial that must not abort the search, and its
-# compact one-liner style is load-bearing for the search loops.  It is
-# covered by tests/test_repair_parquet.py; restyling it is a separate change.
-"scripts/repair_parquet.py" = ["BLE001", "E701", "E702", "PLC0415"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

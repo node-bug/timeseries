@@ -590,31 +590,6 @@ def needs_sync(root: str, *, timeframe: object = DEFAULT_TIMEFRAME,
     return pd.Timestamp(frontier) < pd.Timestamp(target)
 
 
-def _count_unreadable_partitions(root: str) -> tuple:
-    """``(n_unreadable, [tickers])`` for the partitions under ``root``.
-
-    A partition is "unreadable" when its *footer* parses but its data pages do
-    not, or when it cannot be opened at all.  The footer is the cheap check and
-    it is deliberately not enough on its own: a truncated or byte-shifted file
-    still has a valid footer, so counting only files that fail to open would
-    report zero for exactly the archives that are in the worst shape.
-
-    The cost is one full read per partition -- 2.5s for the 13,179-file panel
-    archive -- which is why :func:`archive_integrity` is a separate call rather
-    than part of :func:`archive_status`.
-    """
-    n = 0
-    tickers: set[str] = set()
-    for sym, _day, path in _iter_partition_files(root):
-        try:
-            pq.ParquetFile(path).read()
-        except Exception:  # noqa: BLE001 - any failure means "not readable"
-            logger.warning("unreadable partition: %s", path, exc_info=True)
-            n += 1
-            tickers.add(sym)
-    return n, sorted(tickers)
-
-
 def archive_integrity(root: str) -> dict:
     """Check that every partition under ``root`` can actually be read.
 

@@ -1,9 +1,9 @@
 """Declared dependencies must cover every direct import.
 
 ``pyarrow`` was used directly -- ``store.py`` reads and writes every archive
-partition through ``read_parquet``/``to_parquet``, ``sync.py`` imports
-``pyarrow.parquet`` to probe partitions, and ``scripts/repair_parquet.py``
-imports it at top level -- yet it appeared in neither ``pyproject.toml``'s core
+partition through ``read_parquet``/``to_parquet`` and ``sync.py`` imports
+``pyarrow.parquet`` to probe partitions -- yet it appeared in neither
+``pyproject.toml``'s core
 dependencies nor ``requirements.txt``.  It worked only because Streamlit
 requires it transitively, so a fresh ``pip install -e ".[dev]"`` (the README's
 first path) failed on the first Parquet read with ``ImportError``.
@@ -44,7 +44,7 @@ def _declared(name: str) -> bool:
 class TestPyarrowIsDeclared:
     def test_pyarrow_is_a_core_dependency(self):
         assert _declared("pyarrow"), (
-            "pyarrow is imported directly by store.py/sync.py/repair_parquet.py "
+            "pyarrow is imported directly by store.py/sync.py "
             "but is not in pyproject.toml core dependencies; a core-only install "
             "fails on the first Parquet read"
         )

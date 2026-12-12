@@ -56,7 +56,7 @@ _NS = load_app_functions({
 
 # **One** ``load_app_functions`` call for the whole module, deliberately.  Each call
 # builds its own namespace, and the resolution helpers read a module-level
-# ``ACTIVE_TIMEFRAME`` *list* that ``timeframe_scope`` mutates -- so a figure loaded
+# ``ACTIVE_TIMEFRAME`` *list* -- so a figure loaded
 # through a second namespace resolves its own copy of that list and would keep
 # reporting 1-minute while the test believed it had switched to daily.  That is not a
 # hypothetical: it is how this file's forecast test first reported "+0 min" on a daily
@@ -80,7 +80,7 @@ def resolution(key):
 
     The app holds its resolution in one module-level list the gate mutates, so the only
     faithful way to render something at the other resolution is to set that list --
-    exactly what :func:`app.timeframe_scope` does.  Restored on the way out including
+    Restored on the way out including
     on failure: these tests share one list, and a leaked ``"1d"`` would silently
     re-label every later assertion in the file.
     """

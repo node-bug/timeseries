@@ -21,7 +21,14 @@ import pandas as pd
 
 from .timeframes import DEFAULT_TIMEFRAME, get_timeframe, resolve_timeframe
 
-__all__ = ["build_features", "FEATURE_COLUMNS", "safe_log_return", "quality_report"]
+__all__ = [
+    "build_features",
+    "build_residual_features",
+    "FEATURE_COLUMNS",
+    "RESIDUAL_FEATURE_COLUMNS",
+    "safe_log_return",
+    "quality_report",
+]
 
 #: The feature legs used for matching, in the order they occupy in the matrix's
 #: columns.  All are z-scored before they reach the matcher.
@@ -50,6 +57,13 @@ __all__ = ["build_features", "FEATURE_COLUMNS", "safe_log_return", "quality_repo
 #: Matching is now a pure price question, which is also what the rest of the UI draws
 #: and describes.
 FEATURE_COLUMNS = ("return_z", "path_z")
+
+#: The residual legs, in the same order as :data:`FEATURE_COLUMNS`: the rolling-z of
+#: the residual return and its cumulative path.  Built by
+#: :func:`build_residual_features` from an already-residualised return series, so the
+#: matcher scores the part of the move the benchmark cannot explain with exactly the
+#: same two-leg construction it scores raw tape with.
+RESIDUAL_FEATURE_COLUMNS = ("resid_return_z", "resid_path_z")
 
 # Bars needed before a rolling window produces a usable standard deviation.  Kept as a
 # module constant for back-compat and as the *default* for every timeframe: 20 minutes
@@ -135,6 +149,68 @@ def build_features(
     # per-window z-score the scorer applies later does the local normalisation.
     path = safe_log_return(out["close"]).cumsum()
     out[f"{prefix}path_z"] = (path - path.mean()).where(np.isfinite(path))
+    return out
+
+
+def build_residual_features(
+    df: pd.DataFrame,
+    residual_returns: pd.Series,
+    *,
+    rolling: Optional[int] = None,
+    timeframe: object = DEFAULT_TIMEFRAME,
+) -> pd.DataFrame:
+    """Add residual matching features to a bar frame.
+
+    The residual twin of :func:`build_features`: the same two legs, built from the
+    residual (idiosyncratic) return series instead of the ticker's own log return.
+    ``resid_return_z`` is the rolling-z of the residual return and ``resid_path_z``
+    is its cumulative path with the global mean removed -- exactly the construction
+    ``return_z``/``path_z`` apply to raw returns, so a residual pipeline is scored by
+    the identical matcher on the part of the move the benchmark cannot explain.
+
+    Parameters
+    ----------
+    df
+        Bar frame with at least ``close`` and ``timestamp``.  Copied, never mutated.
+    residual_returns
+        Per-bar residual log returns aligned to ``df`` by position (the caller
+        aligns by timestamp first; see :mod:`timeseries.residual`).  NaN where the
+        residual is undefined -- the first bar, a missing benchmark bar, or the
+        trailing-beta warm-up.  Stored as ``resid_return`` so the amplitude term can
+        measure the residual move.
+    rolling
+        Rolling window for the z-score; ``None`` resolves it from ``timeframe``,
+        exactly as :func:`build_features` does.
+
+    Returns
+    -------
+    DataFrame
+        Copy of ``df`` with ``resid_return``, ``resid_return_z`` and
+        ``resid_path_z`` appended.  ``resid_return_z`` is NaN during warm-up;
+        callers use :func:`finalize_features` with ``prefix="resid_"`` to drop or
+        impute, which drops on ``resid_return_z`` alone -- ``resid_path_z`` has no
+        warm-up of its own, for the same reason ``path_z`` does not.
+    """
+    out = df.copy()
+    tf = resolve_timeframe(timeframe)
+    if rolling is None:
+        rolling = tf.rolling_window
+
+    eps = pd.Series(
+        np.asarray(residual_returns, dtype=float), index=out.index, dtype=float
+    )
+    eps = eps.replace([np.inf, -np.inf], np.nan)
+    out["resid_return"] = eps
+    out["resid_return_z"] = _rolling_z(eps, rolling)
+
+    # The cumulative residual path, mean-removed but not rescaled -- the twin of
+    # ``path_z``.  ``cumsum`` skips NaN, so a warm-up gap does not poison the path;
+    # the rows before the first finite residual are masked back to NaN so the leg
+    # never claims a level it did not measure.
+    path = eps.cumsum()
+    out["resid_path_z"] = (path - path.mean()).where(
+        np.isfinite(path) & eps.notna().cummax()
+    )
     return out
 
 

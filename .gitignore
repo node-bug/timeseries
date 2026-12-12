@@ -1,6 +1,6 @@
 # Python virtual environments — never commit an interpreter or its packages.
 # (.venv/ is also self-ignored by the venv's own .gitignore, but .venv_test/
-# has none, which is how 557 files landed in bd05435c5 "markov tab".)
+# has none, which is how 557 files once landed in the index.)
 .venv/
 .venv_test/
 venv/

@@ -113,7 +113,7 @@ class TestTheBundleIsInlined:
     """
 
     def test_the_renderer_inlines_the_bundle(self):
-        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
+        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_forecast_figure)",
                          "render_clamped_pan_chart body")
         assert "get_plotlyjs" in body, (
             "the renderer no longer loads the bundle from the installed plotly "
@@ -125,7 +125,7 @@ class TestTheBundleIsInlined:
 
     def test_the_renderer_does_not_link_the_bundle(self):
         """A ``<script src>`` is the bug: Streamlit serves ``.js`` as ``text/plain``."""
-        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
+        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_forecast_figure)",
                          "render_clamped_pan_chart body")
         assert "static_asset_url" not in body, (
             "the renderer builds a URL for plotly.js again; Streamlit serves .js as "
@@ -149,7 +149,7 @@ class TestTheBundleIsInlined:
 
     def test_the_renderer_escapes_a_closing_script_tag_in_the_bundle(self):
         """An inline bundle containing ``</script>`` would close the tag early."""
-        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
+        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_forecast_figure)",
                          "render_clamped_pan_chart body")
         assert "</script>" in body and "<\\/script>" in body, (
             "the bundle is inlined without escaping </script>, so a bundle containing "
@@ -221,7 +221,7 @@ class TestPythonSideWiring:
         """A missing file must not take the Price tab down."""
         if not os.path.exists(APP):
             pytest.skip("app.py not present")
-        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
+        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_forecast_figure)",
                          "render_clamped_pan_chart body")
         assert "st.plotly_chart(" in body, (
             "no fallback: a missing asset would blank the panel entirely"
@@ -455,7 +455,7 @@ class TestTheDocumentRendersAChart:
         """
         if not os.path.exists(APP):
             pytest.skip("app.py not present")
-        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_shape_figure)",
+        body = app_block(r"def render_clamped_pan_chart\(.*?\n(?=def build_forecast_figure)",
                          "render_clamped_pan_chart body")
         assert "static_serving_enabled()" in body, (
             "render_clamped_pan_chart does not check whether static/ is served; a "

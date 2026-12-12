@@ -1511,7 +1511,7 @@ class PanelStore:
         lock_path = os.path.join(self.root, ".manifest.lock")
         handle = None
         try:
-            import fcntl
+            import fcntl  # noqa: PLC0415 - POSIX-only; imported lazily so a non-POSIX host degrades to unlocked
         except ImportError:  # pragma: no cover - non-POSIX fallback
             yield
             return
@@ -1537,7 +1537,7 @@ class PanelStore:
         finally:
             if handle is not None:
                 try:
-                    import fcntl as _fcntl
+                    import fcntl as _fcntl  # noqa: PLC0415 - see the lazy import above
 
                     _fcntl.flock(handle.fileno(), _fcntl.LOCK_UN)
                 except Exception:  # noqa: BLE001 - best effort unlock

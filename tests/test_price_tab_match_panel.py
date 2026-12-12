@@ -27,8 +27,6 @@ import ast
 import re
 import textwrap
 
-import plotly.graph_objects as go
-from plotly.subplots import make_subplots as _make_subplots
 
 from timeseries.pipeline import Pipeline
 
@@ -767,82 +765,3 @@ class TestAppAnchorWiring:
         )
 
 
-# --------------------------------------------------------------------------- #
-# build_shape_figure -- subplot geometry
-# --------------------------------------------------------------------------- #
-class TestShapeFigureGeometry:
-    """The per-match overlay must build a valid figure.
-
-    ``make_subplots`` requires ``len(row_heights) == rows`` exactly and raises
-    otherwise.  This function derived its row count from ``FEATURE_COLUMNS`` but wrote
-    ``heights`` as a literal sliced to fit, so the two could disagree -- and when a
-    channel was removed the running server kept its wider matrix in memory
-    against a shorter list, which took the whole page down with a message about
-    subplot geometry that named neither the cause nor the fix.
-    """
-
-    @staticmethod
-    def _figure_for(columns):
-        """Call the app's own ``build_shape_figure`` against a synthetic pipe."""
-        import numpy as np
-        from timeseries import matching as M
-        from apphelpers import load_app_functions
-
-        labels = tuple(columns)
-        n, L = 900, 60
-        rng = np.random.default_rng(0)
-        matrix = np.cumsum(rng.normal(0, 0.01, size=(n, len(labels))), axis=0)
-
-        # A class body does not close over the enclosing function's locals, so this is a
-        # namespace rather than a class.
-        pipe = type("_Pipe", (), {"length": L, "matrix": matrix})()
-
-        ns = load_app_functions(
-            ["build_shape_figure"],
-            namespace={
-                "make_subplots": _make_subplots,
-                "go": go,
-                "np": np,
-                "M": M,
-                "CHANNEL_LABELS": labels,
-            },
-        )
-        return ns["build_shape_figure"](pipe, 100, 400, 1, 1.234)
-
-    def test_builds_for_the_current_feature_columns(self):
-        from timeseries.features import FEATURE_COLUMNS
-
-        fig = self._figure_for(FEATURE_COLUMNS)
-        assert len(fig.data) == 2 * len(FEATURE_COLUMNS), (
-            "one query trace and one match trace per channel"
-        )
-
-    def test_builds_when_a_channel_is_added_or_removed(self):
-        """The guard: geometry follows the channel count, not a hard-coded literal."""
-        for labels in [
-            ("return_z", "path_z"),
-            ("return_z", "extra_z", "path_z"),
-            ("return_z", "extra_z", "other_z", "path_z"),
-        ]:
-            fig = self._figure_for(labels)
-            assert len(fig.data) == 2 * len(labels), (
-                f"{labels} produced {len(fig.data)} traces"
-            )
-
-    def test_path_z_is_drawn_first_and_tallest(self):
-        from timeseries.features import FEATURE_COLUMNS
-
-        fig = self._figure_for(FEATURE_COLUMNS)
-        # ``path_z`` is reordered to the front of the rows, so it is always row 1 and
-        # therefore always owns the primary ``y`` axis -- while the leg that follows it
-        # lands on ``y2``.  Asserting on the axis id rather than on trace order avoids
-        # depending on how many traces precede it.
-        assert fig.data[0].yaxis == "y", "path_z must be the first row"
-        assert fig.data[2].yaxis == "y2", "the other leg must be the second row"
-        # Taller row: ``make_subplots`` normalises row_heights by their total, so
-        # comparing the ratio is the check that actually means something.
-        domain = fig.layout.yaxis.domain
-        top_domain = fig.layout.yaxis2.domain
-        assert (domain[1] - domain[0]) > (top_domain[1] - top_domain[0]), (
-            "path_z must be given the most room -- it is the leg the chart above draws"
-        )

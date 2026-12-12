@@ -73,7 +73,7 @@ back to the unsafe `workqueue` threading layer.
 ## Usage
 
 ```bash
-pytest                                    # 634 tests
+pytest                                    # offline suite (1,100+ tests)
 python -m streamlit run app.py            # dashboard
 ```
 
@@ -156,35 +156,60 @@ renders every body on every pass.
 The maths lives in `src/timeseries/progression.py`; the tab is `render_progression_tab`
 in `app.py`.
 
-### The Markov tab: the null hypothesis
+### The Pattern tab: the most repeated pattern
 
-Every other tab asks what the **shape** of the tape implies. The Markov tab asks what
-it implies if shape is thrown away entirely — if all that is remembered is which of
-eight quantile return buckets the previous bar fell into.
+Every other tab starts from a window *you* chose. The Pattern tab starts from the
+archive itself: at the pattern length you set with its slider, it finds the current
+ticker's most repeated shape — the two windows in its tape that resemble each other
+most closely — and then scores that shape against the whole panel archive, so the
+result is not merely where the shape repeated at home but everywhere in the index
+it happened. A *Search scope* radio chooses the population: *Entire database* (the
+default) anchors on the current ticker and searches every ticker in the panel;
+*This ticker* searches only the current ticker's own tape. Without a panel archive
+the database scope falls back to the single-ticker search and says so.
 
-That is the point of it. A pattern match is only interesting next to the simplest thing
-that could have produced the same number, and this is that thing, written down as its
-own forecast rather than as a claim in prose. If the matcher's out-of-sample lift on
-*Backtest* is no better than this chain's walk-forward hit rate, the shape being
-matched is not carrying information the last bar did not already carry.
+A matrix profile already answers the anchor question: every window's nearest
+neighbour and the distance to it are in the profile, so the smallest distance *is*
+the closest pair. The two windows must not overlap (a window and its shifted copy
+are one occurrence, not a repetition), and flat windows are never candidates — two
+constant stretches score as identical, which would make "nothing happened twice"
+the answer to every quiet archive. The tab overlays the occurrences rebased to
+their own first bars, reports the anchor pair's distance and how many places in
+the database the shape repeats, and lists every occurrence (plus, in the
+single-ticker scope, the other closest pairs and the pair's rarity percentile).
 
-**No peeking, structurally.** The chain is fitted on a training prefix you choose as a
-share of the archive, the live return is the bar at that boundary, and the
-walk-forward driver re-fits on `returns[:i]` at every step rather than once. There is
-no code path by which a later bar reaches the fit.
+A distance gate decides what counts as a repetition at all. Every length has a
+closest pair by construction, so closeness alone cannot be the criterion — on
+noise the closest pair is merely the least-bad one. A pair (or occurrence) only
+counts when its normalised distance is within the gate for its length: 0.65 at
+50 bars, 1.25 at ~100 bars, scaling linearly (`0.013 × length`) because the
+distance between z-scored windows grows with window length. Past the gate the
+tab reports that nothing repeats at that length rather than naming the
+least-bad pair a motif. The anchor pair itself is always the closest shaped
+pair, gated or not — at short lengths a ticker's own closest pair rarely clears
+the gate, yet the same shape can still repeat within the gate in another name,
+and the tab reports both distances so the reader can judge.
 
-**A baseline beside every number.** The forecast is drawn beside the chain's own
-stationary distribution — the "ignore the current state entirely" control — and the
-walk-forward chart's chance line is $1/\text{states}$, not a flat 50%. An eight-way
-prediction guesses right an eighth of the time.
+The length slider opens at 240 bars and moves in steps of 10 — long enough to be
+a shape with a beginning, a middle and an end, and the length at which a
+repetition is a finding rather than an accident — and is bounded below
+by the query floor and
+above by the query ceiling and by half the archive, since a pattern longer than
+half the archive cannot occur twice without overlapping. Shorter patterns repeat
+more easily and mean less; at some length there is no close pair at all, and the
+tab says so rather than promoting the least-bad pair. A close pair is a
+description, not a forecast: it says nothing about what followed either
+occurrence.
 
-**Too few bars is a verdict.** Below 200 training bars the model reports
-*insufficient* and withholds the forecast: a transition matrix estimated from a
-handful of bars is mostly zeros, and a mostly-zero matrix propagates to a confident
-one-hot forecast.
+A second slider, *Occurrences to plot*, sets how many occurrences of the winning
+shape the chart overlays, closest first — starting at the winning pair alone and
+rising to 50. Raising it shows how widely the shape repeats and how far the later
+occurrences drift from it; it only re-draws, since the search behind it runs once
+per length.
 
-The engine is `src/timeseries/markov.py`; the tab is `render_markov_tab` in `app.py`,
-appended last in `TAB_ORDER` so no existing chart's element id moves.
+The engine is `motif_report` / `motif_occurrences` / `panel_motif_report` in
+`src/timeseries/matrix_profile.py`; the tab is `render_pattern_tab` in `app.py`,
+appended after *Backtest* in `TAB_ORDER` so no existing chart's element id moves.
 
 ### The resolution is chosen once, when the app opens
 
@@ -765,7 +790,7 @@ query's near-identical neighbours are excluded too.
 
 - `src/timeseries/` — the library
   - `features.py` — z-scored feature construction
-  - `matrix_profile.py` — STUMPY primitives (profile, distance, discords)
+  - `matrix_profile.py` — STUMPY primitives (profile, distance, discords, motifs)
   - `matching.py` — the funnel, exclusion and suppression over one STUMPY scorer
   - `forecast.py` — conditional forecast with baseline, permutation test, block bootstrap
   - `progression.py` — the lookback sweep: one projection per lookback length, for the
@@ -779,8 +804,9 @@ query's near-identical neighbours are excluded too.
   - `panel.py` — cross-sectional search across many tickers
   - `sync.py` — runs the daily archive sync as a child process, for the UI button
   - `placebo.py` — the guard that runs the pipeline on noise
+  - `_threading.py` — OpenMP preload so Numba uses a safe threading layer
 - `tests/` — including the placebo test, the single most important test here
-- `data/` — bar CSVs, and `data/sp500_panel/` / `data/sp500_daily/` for the multi-ticker archives
+- `data/` — local bar archives (`data/sp500_panel/`, `data/sp500_daily/`); gitignored, rebuildable via `scripts/`
 - `scripts/` — `download_sp500.py` builds the 1-minute panel, `download_daily.py` the
   daily one; both are what the sidebar's *Sync archive now* button shells out to
 - `app.py` — Streamlit dashboard
@@ -788,7 +814,7 @@ query's near-identical neighbours are excluded too.
 
 ## Testing
 
-`pytest` runs 346 tests. The one that matters most is `TestPlacebo`: it runs the whole
+`pytest` runs the offline suite (1,100+ tests; network tests are deselected by default). The one that matters most is `TestPlacebo`: it runs the whole
 pipeline on synthetic random-walk data and asserts it reports **nothing significant**. A
 pattern finder that finds patterns in pure noise is broken, however good it looks on
 real data.

@@ -56,6 +56,10 @@ __all__ = [
     "profile",
     "top_matches",
     "discord_report",
+    "motif_report",
+    "motif_occurrences",
+    "motif_max_distance",
+    "panel_motif_report",
     "numba_guard",
     "threading_layer_status",
 ]
@@ -471,4 +475,444 @@ def discord_report(series: np.ndarray, length: int, *, top: int = 20) -> dict:
         "starts": starts[idx],
         "distances": dists[idx],
         "indices": idx,
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Motifs -- the most repeated pattern
+# --------------------------------------------------------------------------- #
+def _window_std(series: np.ndarray, length: int) -> np.ndarray:
+    """Per-window standard deviation of every length-``length`` window.
+
+    A window with (near-)zero variance has no shape: STUMPY scores two constant
+    windows as distance 0, so a flat stretch would always win a closest-pair
+    search while saying nothing.  Callers use this to keep such windows out of
+    candidacy.  Computed from prefix sums, so it costs O(n) rather than O(n*m).
+    """
+    s = np.asarray(series, dtype=float).ravel()
+    m = int(length)
+    csum = np.concatenate(([0.0], np.cumsum(s)))
+    csq = np.concatenate(([0.0], np.cumsum(s * s)))
+    total = csum[m:] - csum[:-m]
+    total_sq = csq[m:] - csq[:-m]
+    var = total_sq / m - (total / m) ** 2
+    return np.sqrt(np.maximum(var, 0.0))
+
+
+def motif_max_distance(length: int) -> float:
+    """Largest normalised distance that still counts as a repetition, at ``length``.
+
+    STUMPY's distance is the Euclidean distance between two z-scored windows,
+    so it grows with the square root of the window length: two unrelated
+    windows sit near ``sqrt(2 * length)``, and a genuine repeat sits far
+    below that.  A fixed cutoff would therefore be strict at short lengths
+    and meaningless at long ones.  The gate is linear in length instead --
+    ``0.013 * length`` -- which is 0.65 at 50 bars and 1.25 at ~100 bars, and
+    keeps the same per-bar tolerance at every length: a match must agree to
+    within roughly a tenth of a standard deviation per bar, on average.
+
+    This is the line between "the archive repeated this shape" and "this is
+    merely the closest pair that happens to exist".  Every length has a
+    closest pair by construction; without a gate, the least-bad pair on
+    noise would be reported as a motif.
+    """
+    return 0.013 * int(length)
+
+
+def motif_report(
+    series: np.ndarray,
+    length: int,
+    *,
+    top: int = 5,
+    min_separation: Optional[int] = None,
+    max_distance: Optional[float] = None,
+) -> dict:
+    """Rank the most repeated patterns: the closest pairs of windows in ``series``.
+
+    A matrix profile already answers this question.  Row ``i`` holds window ``i``'s
+    nearest neighbour and the distance to it, so the smallest distance in the profile
+    *is* the closest pair of windows anywhere in the series -- the most repeated
+    pattern of this length, in the matrix-profile literature's sense of a motif.
+    This function reads that ranking off one :func:`profile` pass rather than
+    re-scoring anything.
+
+    Three corrections keep the ranking honest:
+
+    * **Pairs are unordered and counted once.**  A mutual nearest-neighbour pair
+      appears twice in the profile (once from each end); the second sighting is the
+      same evidence, not a second pattern.
+    * **The two windows must not overlap.**  ``min_separation`` defaults to one full
+      window length -- the same strict margin as :func:`excl_zone_for` -- so a pair
+      is two distinct occurrences, never a window and its own shifted copy.
+    * **Flat windows are not candidates.**  A constant window has no shape, and
+      STUMPY scores any two of them as distance 0, so without this guard the
+      "most repeated pattern" of a quiet archive would be two stretches of nothing.
+      A window is flat when its standard deviation is zero (or non-finite); the
+      *partner* must be non-flat too, since a flat window's nearest neighbour is
+      meaningless however it was reached.
+
+    Parameters
+    ----------
+    series
+        The 1-D series to search.  Multi-channel input is not accepted: a motif is
+        a statement about one series, and the caller picks the channel.
+    length
+        Window length ``m``, in bars.
+    top
+        How many distinct pairs to return, closest first.
+    min_separation
+        Minimum gap between the two starts of a pair.  Defaults to ``length``.
+    max_distance
+        Largest distance that still counts as a repetition.  Pairs farther
+        apart than this are dropped, so the result can be empty even though a
+        closest pair exists.  ``None`` (the default) applies
+        :func:`motif_max_distance` for this length.
+
+    Returns
+    -------
+    dict with ``length``, ``n_windows``, ``pairs``, ``percentile`` and
+    ``max_distance``:
+
+    ``pairs``
+        List of ``(start_a, start_b, distance)`` tuples, ``start_a < start_b``,
+        closest first.  Empty when no two non-flat, non-overlapping windows
+        repeat within ``max_distance``.
+    ``percentile``
+        The motif distance's percentile against the full profile -- the share of
+        all windows whose nearest neighbour is at least as close.  ``nan`` when
+        there is no pair to rank.
+    ``max_distance``
+        The gate that was applied, echoed so a caller can report it without
+        recomputing it.
+    """
+    s = np.asarray(series, dtype=float).ravel()
+    m = int(length)
+    if m <= 0:
+        raise ValueError(f"invalid window length {m}")
+    gate = motif_max_distance(m) if max_distance is None else float(max_distance)
+    if len(s) < 2 * m:
+        # Two non-overlapping windows cannot exist, so there is no pair to find.
+        # Reported as an empty result rather than raised: "too short to repeat"
+        # is a finding about the archive, not a programming error.
+        return {
+            "length": m,
+            "n_windows": max(0, len(s) - m + 1),
+            "pairs": [],
+            "percentile": float("nan"),
+            "max_distance": gate,
+        }
+    if not np.isfinite(s).all():
+        raise ValueError("series contains non-finite values")
+
+    sep = m if min_separation is None else int(min_separation)
+    res = profile(s, m)
+    dists = res.distances
+    nn = res.indices
+    stds = _window_std(s, m)
+    shaped = np.isfinite(stds) & (stds > 0.0)
+
+    finite = np.isfinite(dists)
+    population = dists[finite]
+
+    seen: set = set()
+    pairs: list = []
+    # Ascending distance is the ranking; a stable sort keeps ties in start order,
+    # so equal-distance pairs report deterministically.
+    for i in np.argsort(np.where(finite, dists, np.inf), kind="stable"):
+        if len(pairs) >= int(top):
+            break
+        i = int(i)
+        if not finite[i] or not shaped[i]:
+            continue
+        if float(dists[i]) > gate:
+            # Ascending order: nothing further down the list can pass either.
+            break
+        j = int(nn[i])
+        if j < 0 or j >= len(nn) or j == i:
+            continue
+        if not shaped[j]:
+            continue
+        a, b = (i, j) if i < j else (j, i)
+        if b - a < sep:
+            continue
+        if (a, b) in seen:
+            continue
+        seen.add((a, b))
+        pairs.append((a, b, float(dists[i])))
+
+    percentile = float("nan")
+    if pairs and population.size:
+        percentile = float((population <= pairs[0][2]).mean())
+    return {
+        "length": m,
+        "n_windows": res.n_windows,
+        "pairs": pairs,
+        "percentile": percentile,
+        "max_distance": gate,
+    }
+
+
+def motif_occurrences(
+    series: np.ndarray,
+    length: int,
+    start: int,
+    *,
+    top: int = 10,
+    min_separation: Optional[int] = None,
+    max_distance: Optional[float] = None,
+) -> list:
+    """Every occurrence of one window's shape elsewhere in ``series``, closest first.
+
+    Scores the window at ``start`` against every window of ``series`` with
+    :func:`distance_profile` -- the same per-query path the matcher uses -- then
+    keeps the temporally separated survivors via
+    :func:`timeseries.matching.non_max_suppression`.  The window itself and its
+    overlapping neighbours are excluded by that separation, so the result is the
+    *other* places this shape happened, never the occurrence it was read from.
+
+    ``max_distance`` gates what counts as an occurrence, exactly as in
+    :func:`motif_report`: windows farther than the gate from the query shape
+    are not repetitions of it, however close they are relative to the rest of
+    the archive.  ``None`` (the default) applies :func:`motif_max_distance`.
+
+    Returns a list of ``(start, distance)`` tuples, closest first.  Empty when
+    no other window of this length repeats the shape within the gate.
+    """
+    # Local import for the same reason as top_matches: matching imports this
+    # module at top level, so the reverse edge would be circular.
+    from .matching import non_max_suppression  # noqa: PLC0415
+
+    s = np.asarray(series, dtype=float).ravel()
+    m = int(length)
+    start = int(start)
+    if m <= 0 or not 0 <= start <= len(s) - m:
+        raise ValueError(
+            f"invalid window start {start} for length {m} in series of length {len(s)}"
+        )
+    if not np.isfinite(s).all():
+        raise ValueError("series contains non-finite values")
+
+    sep = m if min_separation is None else int(min_separation)
+    gate = motif_max_distance(m) if max_distance is None else float(max_distance)
+    query = s[start:start + m]
+    dists = distance_profile(query, s, query_idx=start)
+    starts = np.arange(len(dists), dtype=np.int64)
+    # The query's own neighbourhood is not evidence: suppress everything within
+    # one window of the query start before ranking what remains.  Windows past
+    # the gate are not repetitions either, so they are suppressed the same way
+    # -- the ranking below then only ever sees qualifying occurrences.
+    scores = np.where(
+        (np.abs(starts - start) >= sep) & (dists <= gate), dists, np.inf)
+    chosen = non_max_suppression(starts, scores, sep, int(top))
+    # NMS pads its result with inf-scored candidates when fewer than ``top``
+    # qualify -- the query itself among them, at distance 0.  Only finite
+    # scores are occurrences; everything else was suppressed on purpose.
+    return [(int(starts[i]), float(dists[i])) for i in chosen
+            if np.isfinite(scores[i])]
+
+
+def _shaped_mask(series: np.ndarray, length: int) -> np.ndarray:
+    """Which length-``length`` windows of ``series`` have a shape at all.
+
+    A window is shaped when its standard deviation is finite and clears a
+    floor relative to its own ticker's typical window: ``1e-3`` times the
+    median window std.  The relative floor matters at panel scale.  On a
+    single series ``std > 0`` suffices, but across 500 tickers a window whose
+    price barely moved -- a few ticks of a thin name, repeated because the
+    quote did not change -- has a tiny but non-zero std, and two such windows
+    z-score to the *same* shape at distance ~0.  Measured on the live daily
+    archive, the closest pair in the database at 10 bars is exactly that: two
+    windows of AES with std 1.5e-4 against a median window std of 1.7e-2.
+    """
+    stds = _window_std(series, length)
+    shaped = np.isfinite(stds) & (stds > 0.0)
+    if shaped.any():
+        floor = 1e-3 * float(np.median(stds[shaped]))
+        shaped &= stds >= floor
+    return shaped
+
+
+def panel_motif_report(
+    panel: dict,
+    anchor_ticker: str,
+    length: int,
+    *,
+    top: int = 50,
+    max_distance: Optional[float] = None,
+    channel: int = 1,
+) -> dict:
+    """Find the anchor ticker's most repeated pattern, then search it everywhere.
+
+    The cross-sectional twin of :func:`motif_report`, anchored on one ticker.
+    The question is not "what is the most repeated pattern among all tickers
+    against all tickers" -- that is an all-pairs search over millions of
+    windows, and it is not an interactive computation.  It is: *this* ticker's
+    most repeated shape, and every place that shape occurs in the whole
+    database.  Two stages:
+
+    1. **Anchor.**  The anchor ticker's own matrix profile
+       (:func:`profile`) gives its closest pair of non-overlapping, shaped
+       windows -- the same ranking :func:`motif_report` reads, but taken
+       *ungated*: the closest shaped pair is the anchor whether or not it
+       clears the gate.  The gate is a statement about what counts as a
+       repetition, and at short lengths real archives rarely clear it within
+       one ticker (measured on the daily panel: AAPL's closest shaped pair is
+       0.187 at 10 bars against a 0.13 gate, 0.975 at 50 against 0.65), yet
+       the same shape can still occur within the gate in another ticker.
+       Gating the anchor would report "no pattern" for a ticker whose shape
+       the database plainly repeats.  The anchor pair's distance is reported
+       separately, so the reader can see whether the anchor itself repeated
+       within its own tape.
+    2. **Database scan.**  The anchor window (at the pair's first start) is
+       scored against every ticker with :func:`distance_profile` -- one query
+       against the whole panel, O(panel) rather than O(candidates x panel).
+       Hits must be shaped (see :func:`_shaped_mask`), within the gate
+       (:func:`motif_max_distance` by default), and -- in the anchor ticker
+       itself -- outside the anchor window's own neighbourhood, so the query
+       never matches itself or its shifted copies.  Per ticker the hits are
+       non-maximum suppressed at one window of separation, then pooled
+       closest-first across the database.
+
+    Windows never straddle a ticker boundary, because every scoring pass runs
+    inside one contiguous series.  Tickers shorter than ``length`` are
+    skipped: a query longer than the series has no windows to score.
+
+    Parameters
+    ----------
+    panel
+        ``{ticker: (matrix, frame)}`` as :func:`timeseries.panel.build_panel`
+        returns.  Only the matrix is read; the frame rides along so callers
+        can hand the mapping over unchanged.
+    anchor_ticker
+        The ticker whose most repeated pattern anchors the search.  Must be
+        present in ``panel`` with at least ``2 * length`` bars.
+    length
+        Window length ``m``, in bars.
+    top
+        How many occurrences to return, closest first.
+    max_distance
+        Largest distance that still counts as a repetition in the database.
+        ``None`` (the default) applies :func:`motif_max_distance` for this
+        length.  The anchor pair is *not* gated by it (see above).
+    channel
+        Feature channel to score.  ``1`` is ``path_z``, the drawn price path.
+
+    Returns
+    -------
+    dict with ``length``, ``n_windows``, ``n_tickers``, ``anchor``,
+    ``occurrences`` and ``max_distance``:
+
+    ``anchor``
+        ``(start_a, start_b, distance)`` -- the anchor ticker's closest pair
+        of shaped, non-overlapping windows, ungated.  ``None`` when the
+        anchor ticker holds no such pair (too short, or every window flat).
+    ``occurrences``
+        List of ``(ticker, start, distance)`` tuples, closest first: every
+        place the anchor shape occurs in the database within the gate,
+        non-maximum suppressed per ticker.  The anchor's own pair partner
+        appears here when it is within the gate, as does any other ticker's
+        window.  Empty when the shape repeats nowhere within the gate.
+    ``n_windows``
+        Total windows scored across the database.
+    ``n_tickers``
+        Tickers long enough to score.
+    """
+    # Local import for the same reason as motif_occurrences: matching imports
+    # this module at top level, so the reverse edge would be circular.
+    from .matching import non_max_suppression  # noqa: PLC0415
+
+    m = int(length)
+    if m <= 0:
+        raise ValueError(f"invalid window length {m}")
+    gate = motif_max_distance(m) if max_distance is None else float(max_distance)
+
+    def _series(ticker: str) -> Optional[np.ndarray]:
+        entry = panel.get(ticker)
+        if entry is None:
+            return None
+        matrix = np.asarray(entry[0], dtype=float)
+        if matrix.ndim != 2 or matrix.shape[1] <= channel:
+            return None
+        series = np.ascontiguousarray(matrix[:, channel], dtype=float)
+        return series if np.isfinite(series).all() else None
+
+    anchor_series = _series(anchor_ticker)
+    if anchor_series is None or len(anchor_series) < 2 * m:
+        return {
+            "length": m,
+            "n_windows": 0,
+            "n_tickers": 0,
+            "anchor": None,
+            "occurrences": [],
+            "max_distance": gate,
+        }
+
+    # ---- Stage 1: the anchor ticker's closest shaped pair (ungated) ------- #
+    res = profile(anchor_series, m)
+    dists = res.distances
+    nn = res.indices
+    shaped = _shaped_mask(anchor_series, m)
+    finite = np.isfinite(dists)
+    anchor = None
+    for i in np.argsort(np.where(finite, dists, np.inf), kind="stable"):
+        i = int(i)
+        if not finite[i] or not shaped[i]:
+            continue
+        j = int(nn[i])
+        if j < 0 or j >= len(nn) or j == i or not shaped[j]:
+            continue
+        a, b = (i, j) if i < j else (j, i)
+        if b - a < m:
+            continue
+        anchor = (a, b, float(dists[i]))
+        break
+    if anchor is None:
+        return {
+            "length": m,
+            "n_windows": int(res.n_windows),
+            "n_tickers": 0,
+            "anchor": None,
+            "occurrences": [],
+            "max_distance": gate,
+        }
+
+    # ---- Stage 2: score the anchor shape against the whole database ------- #
+    query = np.ascontiguousarray(anchor_series[anchor[0]:anchor[0] + m],
+                                 dtype=float)
+    occurrences: list = []
+    n_windows = 0
+    n_tickers = 0
+    for ticker in sorted(panel):
+        series = _series(ticker)
+        if series is None or len(series) < m:
+            continue
+        n_tickers += 1
+        n_windows += len(series) - m + 1
+        dp = distance_profile(query, series)
+        if not dp.size:
+            continue
+        scores = np.where(
+            _shaped_mask(series, m) & np.isfinite(dp) & (dp <= gate), dp, np.inf)
+        if ticker == anchor_ticker:
+            # The query's own neighbourhood is not evidence: suppress every
+            # window within one window of the anchor start, so the anchor
+            # never matches itself or a shifted copy of itself.  The pair
+            # partner sits at least one window away and survives.
+            starts = np.arange(len(dp))
+            scores = np.where(np.abs(starts - anchor[0]) >= m, scores, np.inf)
+        starts = np.arange(len(dp), dtype=np.int64)
+        chosen = non_max_suppression(starts, scores, m, int(top))
+        for idx in chosen:
+            if np.isfinite(scores[idx]):
+                occurrences.append(
+                    (ticker, int(starts[idx]), float(dp[idx])))
+
+    occurrences.sort(key=lambda hit: hit[2])
+    return {
+        "length": m,
+        "n_windows": int(n_windows),
+        "n_tickers": int(n_tickers),
+        "anchor": anchor,
+        "occurrences": occurrences[:int(top)],
+        "max_distance": gate,
     }

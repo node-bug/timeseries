@@ -80,7 +80,7 @@ def _resolution(key):
 
     The app resolves a resolution through one module-level list that the gate mutates,
     so the only faithful way to exercise a helper under the other resolution is to set
-    that list -- exactly what :func:`app.timeframe_scope` does.  Restored on the way
+    that list.  Restored on the way
     out, including on failure, because these tests share one ``ACTIVE_TIMEFRAME``
     instance and a leaked ``"1d"`` would silently re-label every later assertion in
     the file.

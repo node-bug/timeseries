@@ -27,7 +27,6 @@ reimplemented the old ``n_bars`` signature and the grep still found the same lin
 from __future__ import annotations
 
 import ast
-import contextlib
 import functools
 import logging
 import os
@@ -235,10 +234,6 @@ def load_app_functions(names, namespace=None) -> dict:
         "Optional": typing.Optional,
         "Sequence": typing.Sequence,
         "Tuple": typing.Tuple,
-        # ``timeframe_scope`` is a ``@contextmanager``, so its own decorator has to
-        # resolve in this namespace.  Supplied for the same reason as ``np`` above:
-        # importing app.py's import block would run the UI.
-        "contextmanager": contextlib.contextmanager,
     }
     if namespace:
         ns.update(namespace)
@@ -317,8 +312,7 @@ def load_app_functions(names, namespace=None) -> dict:
     # name rather than at import.
     #
     # Ordering matters only because these four are mutually referential through the
-    # module-level ``ACTIVE_TIMEFRAME`` list; ``timeframe_scope`` is the context
-    # manager used to render one tab under another tab's resolution.
+    # module-level ``ACTIVE_TIMEFRAME`` list.
     # ``tf_key`` and ``state_key`` come first: they are the resolution-aware key
     # builders, and every bar-indexed key accessor (``price_brush_key`` and friends)
     # is defined in terms of ``state_key``.  Extracting one without the others fails
@@ -371,8 +365,7 @@ def load_app_functions(names, namespace=None) -> dict:
                         "_frozen_or_rebuilt_match",
                         "_frozen_or_rebuilt_match_window",
                         "_freeze_closest_match",
-                        "panel_root_for",
-                        "timeframe_scope"]
+                        "panel_root_for"]
     for name in dependency_order:
         _exec_top_level(tree, ns, name, required=bool(_TF_USERS & set(names)))
 
@@ -382,19 +375,6 @@ def load_app_functions(names, namespace=None) -> dict:
         if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in wanted:
             exec(compile(ast.Module(body=[node], type_ignores=[]), APP, "exec"), ns)
             found.add(node.name)
-
-    # Names extracted to a library module (app.py re-exports them) resolve from
-    # there instead of failing: the definition moved, the behaviour did not.
-    # ``timeseries.markov_figures`` is the first such module; a name is only
-    # satisfied this way when the library actually defines it.
-    missing = wanted - found
-    if missing:
-        from timeseries import markov_figures as _mf  # noqa: PLC0415 - deliberate local
-
-        for name in sorted(missing):
-            if hasattr(_mf, name):
-                ns[name] = getattr(_mf, name)
-                found.add(name)
 
     missing = wanted - found
     assert not missing, "{} not found at module level in app.py".format(
